@@ -7,6 +7,7 @@
 //! `pause`, or `rename` command, so restart is emulated as stop + start.
 
 use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
 
 use super::client::WslcClient;
 use super::types::{Container, Image, Network, Stat, Volume};
@@ -19,7 +20,9 @@ pub struct LogOptions {
 }
 
 /// A full container-run specification, mirroring the useful `wslc run` flags.
-#[derive(Debug, Clone, Default)]
+///
+/// Serialized into container backups, so keep field names stable.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RunSpec {
     pub image: String,
     pub name: String,
@@ -42,6 +45,11 @@ pub struct RunSpec {
     pub detach: bool,
     pub auto_remove: bool,
     pub publish_all: bool,
+    /// Restart policy (`always`, `unless-stopped`, `on-failure[:N]`).
+    /// Empty (or `no`) means "do not pass `--restart`" — wslc 2.x has no such
+    /// flag, and omitting it is also the right default for new containers.
+    #[serde(default)]
+    pub restart: String,
 }
 
 impl RunSpec {
@@ -65,6 +73,9 @@ impl RunSpec {
         push_kv(&mut args, "-m", &self.memory);
         push_kv(&mut args, "--cpus", &self.cpus);
         push_kv(&mut args, "--entrypoint", &self.entrypoint);
+        if !self.restart.trim().is_empty() && !self.restart.eq_ignore_ascii_case("no") {
+            push_kv(&mut args, "--restart", &self.restart);
+        }
         push_repeated(&mut args, "-p", &self.ports);
         push_repeated(&mut args, "-e", &self.env);
         push_repeated(&mut args, "-v", &self.volumes);
@@ -81,21 +92,7 @@ impl RunSpec {
 
     /// A human-readable summary of the equivalent CLI, for the confirm/preview.
     pub fn preview(&self) -> String {
-        let joined = self
-            .to_args()
-            .iter()
-            // 含空格的参数在 preview 中加引号，保证展示行复制后可直接执行。
-            .map(|token| {
-                if token.is_empty() {
-                    "\"\"".to_string()
-                } else if token.chars().any(|c| c.is_whitespace()) {
-                    format!("\"{token}\"")
-                } else {
-                    token.clone()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
+        let joined = quote_join(&self.to_args());
         format!("wslc {joined}")
     }
 }
@@ -129,9 +126,17 @@ impl WslcClient {
         self.run_json(&["list", "--all", "--format", "json"])
     }
 
-    /// `wslc images --format json`
+    /// `wslc images --digests --format json`
+    ///
+    /// `--digests` is what fills the `Digest` column (without it wslc prints
+    /// `<none>`). wslc 2.9.3 did not document the flag, so fall back to the
+    /// plain listing instead of failing the whole image refresh: the optional
+    /// field simply stays empty.
     pub fn list_images(&self) -> Result<Vec<Image>> {
-        self.run_json(&["images", "--format", "json"])
+        match self.run_json(&["images", "--digests", "--format", "json"]) {
+            Ok(images) => Ok(images),
+            Err(_) => self.run_json(&["images", "--format", "json"]),
+        }
     }
 
     /// `wslc volume list --format json`
@@ -165,6 +170,22 @@ impl WslcClient {
     /// `wslc inspect <target>` (raw JSON text)
     pub fn inspect(&self, target: &str) -> Result<String> {
         self.run(&["inspect", target])
+    }
+
+    /// `wslc inspect <target>...` — one process for many containers, parsed
+    /// into profiles. Used by the update scanner and backup export.
+    pub fn inspect_many(
+        &self,
+        targets: &[String],
+    ) -> Result<Vec<super::profile::ContainerInspect>> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args: Vec<&str> = Vec::with_capacity(targets.len() + 1);
+        args.push("inspect");
+        args.extend(targets.iter().map(String::as_str));
+        let raw = self.run(&args)?;
+        super::profile::parse_inspect_output(&raw)
     }
 
     /// `wslc exec [-w dir] [-u user] <target> <argv...>` — non-interactive.
@@ -319,12 +340,33 @@ impl WslcClient {
     }
 }
 
+/// Join already-split arguments into a command line that [`tokenize`] can
+/// parse back. Whitespace-containing tokens are quoted; tokens containing a
+/// double quote use single quotes when possible.
+pub(crate) fn quote_join(tokens: &[String]) -> String {
+    tokens
+        .iter()
+        .map(|token| {
+            if token.is_empty() {
+                "\"\"".to_string()
+            } else if !token.chars().any(|c| c.is_whitespace()) {
+                token.clone()
+            } else if token.contains('"') && !token.contains('\'') {
+                format!("'{token}'")
+            } else {
+                format!("\"{token}\"")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Split a command line into arguments, honoring single and double quotes.
 ///
 /// Quotes group whitespace-containing arguments and are removed from the output
 /// (e.g. `-v "C:\a b:/x"` → `["-v", "C:\a b:/x"]`). Nested quotes of the other
 /// kind are kept literally, matching how `bash -c "…"` payloads are written.
-fn tokenize(input: &str) -> Vec<String> {
+pub(crate) fn tokenize(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut has_token = false;
@@ -394,6 +436,7 @@ mod tests {
             detach: true,
             auto_remove: true,
             publish_all: true,
+            restart: "unless-stopped".into(),
         };
         assert_eq!(
             spec.to_args(),
@@ -418,6 +461,8 @@ mod tests {
                 "1.5",
                 "--entrypoint",
                 "/entry.sh",
+                "--restart",
+                "unless-stopped",
                 "-p",
                 "8080:80",
                 "-p",

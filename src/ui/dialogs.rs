@@ -7,6 +7,7 @@ use egui::{Align2, Color32, RichText};
 
 use crate::app::WslcDesktopApp;
 use crate::poller::UiRequest;
+use crate::ui::layout::truncate;
 
 /// How long a toast stays visible.
 const TOAST_TTL: Duration = Duration::from_secs(4);
@@ -90,8 +91,8 @@ impl WslcDesktopApp {
 
         if confirmed {
             if let Some(mut state) = self.confirm.take() {
-                if let Some(action) = state.action.take() {
-                    self.send(UiRequest::Action(action));
+                if let Some(request) = state.request.take() {
+                    self.send(request);
                 }
             }
         } else if cancelled {
@@ -141,6 +142,12 @@ impl WslcDesktopApp {
                                     field(ui, "CPUs", &mut d.cpus, "0.5, 2");
                                     field(ui, "Entrypoint", &mut d.entrypoint, "(optional)");
                                     field(ui, "Command", &mut d.command, "override CMD");
+                                    field(
+                                        ui,
+                                        "Restart",
+                                        &mut d.restart,
+                                        "no / always / unless-stopped",
+                                    );
                                     ui.end_row();
                                 });
 
@@ -200,6 +207,300 @@ impl WslcDesktopApp {
             }
         } else if cancel {
             self.run_dialog = None;
+        }
+    }
+
+    /// Confirm + preview for an in-place container rebuild.
+    pub(crate) fn draw_rebuild_dialog(&mut self, ctx: &egui::Context) {
+        if self.rebuild_dialog.is_none() {
+            return;
+        }
+        let mut do_update = false;
+        let mut load_wizard = false;
+        let mut cancel = false;
+        let mut preview = String::new();
+
+        if let Some(d) = self.rebuild_dialog.as_mut() {
+            egui::Window::new("Update container")
+                .collapsible(false)
+                .resizable(true)
+                .default_width(640.0)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  ·  {}  ·  runs {}",
+                            d.profile.source_name,
+                            if d.profile.source_running {
+                                "running"
+                            } else {
+                                "stopped"
+                            },
+                            d.profile
+                                .image_id
+                                .strip_prefix("sha256:")
+                                .unwrap_or(&d.profile.image_id)
+                                .chars()
+                                .take(12)
+                                .collect::<String>()
+                        ))
+                        .strong(),
+                    )
+                    .on_hover_text(format!("created {}", d.profile.created));
+                    ui.add_space(4.0);
+
+                    egui::Grid::new("rebuild_form")
+                        .num_columns(2)
+                        .spacing([10.0, 8.0])
+                        .min_col_width(100.0)
+                        .show(ui, |ui| {
+                            ui.label("New image");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut d.new_image)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("repository:tag"),
+                            );
+                            ui.end_row();
+                        });
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut d.pull,
+                        "Pull the image first (check registry for a newer version)",
+                    );
+                    ui.add_space(6.0);
+
+                    ui.label(
+                        RichText::new(format!(
+                            "{} port(s) · {} env var(s) · {} mount(s) · restart {}",
+                            d.profile.spec.ports.len(),
+                            d.profile.spec.env.len(),
+                            d.profile.spec.volumes.len(),
+                            if d.profile.spec.restart.is_empty() {
+                                "no"
+                            } else {
+                                &d.profile.spec.restart
+                            }
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                    ui.add_space(6.0);
+
+                    let mut spec = d.profile.spec.clone();
+                    spec.image = d.new_image.trim().to_string();
+                    preview = spec.preview();
+                    egui::ScrollArea::vertical()
+                        .max_height(150.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(&preview).monospace().small().weak());
+                        });
+
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "wslc has no rename: the old container is stopped and removed before \
+                             the new one starts. A backup is written automatically; if the new \
+                             image fails to start, the old image id is retried.",
+                        )
+                        .small()
+                        .color(Color32::from_rgb(0xe0, 0x9b, 0x2d)),
+                    );
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let can = !d.new_image.trim().is_empty();
+                        if ui
+                            .add_enabled(can, egui::Button::new("Update container"))
+                            .clicked()
+                        {
+                            do_update = true;
+                        }
+                        if ui
+                            .button("Load into wizard")
+                            .on_hover_text("Edit every parameter before rebuilding")
+                            .clicked()
+                        {
+                            load_wizard = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+        }
+
+        if do_update {
+            if let Some(d) = self.rebuild_dialog.take() {
+                let mut spec = d.profile.spec.clone();
+                spec.image = d.new_image.trim().to_string();
+                let message = format!(
+                    "Recreate \"{}\" with {}?\n\nIt will be stopped and removed first; a backup \
+                     is written automatically.\n\n{}",
+                    d.profile.source_name,
+                    d.new_image.trim(),
+                    spec.preview()
+                );
+                self.confirm_request(
+                    message,
+                    UiRequest::Rebuild {
+                        profile: Box::new(d.profile),
+                        new_image: d.new_image.trim().to_string(),
+                        pull: d.pull,
+                    },
+                );
+            }
+        } else if load_wizard {
+            if let Some(d) = self.rebuild_dialog.take() {
+                let mut spec = d.profile.spec.clone();
+                spec.image = d.new_image.trim().to_string();
+                self.run_dialog = Some(crate::app::RunDialog::from_spec(&spec));
+            }
+        } else if cancel {
+            self.rebuild_dialog = None;
+        }
+    }
+
+    /// Browse backup bundles, load one into the wizard, or restore it.
+    pub(crate) fn draw_backup_dialog(&mut self, ctx: &egui::Context) {
+        if self.backup_dialog.is_none() {
+            return;
+        }
+        let mut reload = false;
+        let mut load_spec: Option<crate::wslc::RunSpec> = None;
+        let mut restore: Option<crate::wslc::ContainerProfile> = None;
+        let mut close = false;
+        let dir = crate::wslc::backups_dir();
+
+        if let Some(d) = self.backup_dialog.as_mut() {
+            egui::Window::new("Backups & restore")
+                .collapsible(false)
+                .resizable(true)
+                .default_width(820.0)
+                .default_height(520.0)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Folder:").weak());
+                        ui.label(RichText::new(dir.display().to_string()).monospace().small())
+                            .on_hover_text("Backups contain env vars and may contain passwords");
+                        if ui.small_button("Open folder").clicked() {
+                            let _ = std::process::Command::new("explorer.exe")
+                                .arg(&dir)
+                                .spawn();
+                        }
+                        if ui.small_button("Reload").clicked() {
+                            reload = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    if d.entries.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No backups yet. Use “Backup all” or the Backup button on a container.",
+                            )
+                            .weak(),
+                        );
+                    }
+
+                    egui::ScrollArea::vertical()
+                        .max_height(430.0)
+                        .show(ui, |ui| {
+                            for (path, bundle) in &d.entries {
+                                let file = std::path::Path::new(path)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| path.clone());
+                                let title = format!(
+                                    "{}  ·  {}  ·  {} container(s)",
+                                    file,
+                                    bundle.exported_at,
+                                    bundle.profiles.len()
+                                );
+                                egui::CollapsingHeader::new(title)
+                                    .id_salt(path)
+                                    .default_open(d.entries.len() == 1)
+                                    .show(ui, |ui| {
+                                        for profile in &bundle.profiles {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(&profile.source_name).strong(),
+                                                );
+                                                ui.label(
+                                                    RichText::new(truncate(&profile.image, 46))
+                                                        .weak()
+                                                        .small(),
+                                                )
+                                                .on_hover_text(&profile.image);
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} port(s) · {} mount(s)",
+                                                        profile.spec.ports.len(),
+                                                        profile.spec.volumes.len()
+                                                    ))
+                                                    .small()
+                                                    .weak(),
+                                                )
+                                                .on_hover_text(profile.summary());
+                                                if ui
+                                                    .small_button("Wizard")
+                                                    .on_hover_text("Load into the Run wizard for review")
+                                                    .clicked()
+                                                {
+                                                    load_spec = Some(profile.spec.clone());
+                                                }
+                                                if ui
+                                                    .small_button("Restore")
+                                                    .on_hover_text(
+                                                        "Recreate now; an existing container with this name is replaced",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    restore = Some(profile.clone());
+                                                }
+                                            });
+                                        }
+                                    });
+                            }
+                        });
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "Restore replaces the container of the same name. Volumes are bind \
+                             mounts, so data stays on disk.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                    ui.add_space(6.0);
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+        }
+
+        if reload {
+            self.backup_dialog = Some(crate::app::BackupDialog::load());
+        } else if let Some(spec) = load_spec {
+            self.run_dialog = Some(crate::app::RunDialog::from_spec(&spec));
+            self.backup_dialog = None;
+        } else if let Some(profile) = restore {
+            let message = format!(
+                "Restore \"{}\" from backup?\n\nAn existing container with this name is removed \
+                 first. The backup's own ports must be free.",
+                profile.source_name
+            );
+            self.confirm_request(
+                message,
+                UiRequest::Restore {
+                    profile: Box::new(profile),
+                },
+            );
+            self.backup_dialog = None;
+        } else if close {
+            self.backup_dialog = None;
         }
     }
 

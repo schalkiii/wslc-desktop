@@ -6,8 +6,10 @@
 
 pub mod client;
 pub mod commands;
+pub mod profile;
 pub mod types;
 
 pub use client::{LogStream, WslcClient};
 pub use commands::{LogOptions, RunSpec};
+pub use profile::{backups_dir, load_bundles, BackupBundle, ContainerProfile};
 pub use types::{Container, ContainerState, Image, Network, Stat, Volume};

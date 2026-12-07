@@ -11,19 +11,31 @@
 //! request runs at a time, maintaining the previous action-ordering semantics.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::wslc::{
+    profile::{parse_inspect_output, write_bundle, ContainerProfile},
     Container, Image, LogOptions, LogStream, Network, RunSpec, Stat, Volume, WslcClient,
 };
 
 /// Snapshot poll cadence (containers + images + volumes + networks + stats).
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+/// How long a login launch waits for the WSL VM / `wslc` to become usable.
+const AUTOSTART_WAIT: Duration = Duration::from_secs(180);
+
 /// Default number of log lines to tail.
 pub const LOG_TAIL: u32 = 500;
+
+/// One container in a batch rebuild. The image tag was already refreshed by
+/// the per-container Pull check, so a batch does not pull again.
+pub struct RebuildItem {
+    pub profile: ContainerProfile,
+    pub new_image: String,
+}
 
 /// Requests sent from the UI thread to the worker.
 pub enum UiRequest {
@@ -31,12 +43,8 @@ pub enum UiRequest {
     RefreshNow,
     /// Enable or disable periodic auto-refresh.
     SetAutoRefresh(bool),
-    /// Window visibility and login-autostart activity; controls background
-    /// throttling so a hidden window stops spawning wslc processes.
-    SetPollingContext {
-        window_visible: bool,
-        autostart_active: bool,
-    },
+    /// Window visibility; a hidden window stops spawning wslc processes.
+    SetPollingContext { window_visible: bool },
     /// A container/image/volume/network lifecycle action.
     Action(Action),
     /// One-shot log tail for a container target.
@@ -47,6 +55,34 @@ pub enum UiRequest {
     StopLogFollow,
     /// Fetch `wslc inspect` text for a target.
     Inspect { target: String },
+    /// Inspect many containers in one process and convert them into profiles
+    /// (update scanner).
+    InspectProfiles { targets: Vec<String> },
+    /// Export one or more containers' creation parameters to `dir`.
+    ExportBackups {
+        dir: PathBuf,
+        prefix: String,
+        targets: Vec<String>,
+    },
+    /// Rebuild a container from its captured profile, optionally pulling the
+    /// new image first. Writes an automatic backup before touching the old one.
+    Rebuild {
+        profile: Box<ContainerProfile>,
+        new_image: String,
+        pull: bool,
+    },
+    /// Rebuild several containers sequentially; stops at the first failure.
+    RebuildBatch { items: Vec<RebuildItem> },
+    /// Login launch: start the checked containers from the background worker.
+    /// This must not depend on egui frames — a silent launch hides the window
+    /// and stops its update loop.
+    Autostart {
+        names: Vec<String>,
+        exit_after: bool,
+    },
+    /// Recreate a container from a backup profile, replacing an existing
+    /// container with the same name.
+    Restore { profile: Box<ContainerProfile> },
     /// Execute a command inside a running container.
     Exec {
         target: String,
@@ -84,6 +120,47 @@ pub enum Action {
     PruneNetworks,
 }
 
+impl Action {
+    /// Label shared by the Operations log and the worker's completion event.
+    pub fn label(&self) -> String {
+        match self {
+            Action::Start(t) => format!("start {t}"),
+            Action::Stop(t) => format!("stop {t}"),
+            Action::Restart(t) => format!("restart {t}"),
+            Action::Kill(t) => format!("kill {t}"),
+            Action::RemoveContainer(t) => format!("remove {t}"),
+            Action::PruneContainers => "prune containers".to_string(),
+            Action::RemoveImage(t) => format!("rmi {t}"),
+            Action::PruneImages => "prune images".to_string(),
+            Action::RemoveVolume(t) => format!("volume remove {t}"),
+            Action::PruneVolumes => "prune volumes".to_string(),
+            Action::RemoveNetwork(t) => format!("network remove {t}"),
+            Action::PruneNetworks => "prune networks".to_string(),
+        }
+    }
+}
+
+impl UiRequest {
+    /// Operations-log label for requests that produce an `ActionDone` event.
+    pub fn label(&self) -> Option<String> {
+        match self {
+            UiRequest::Action(action) => Some(action.label()),
+            UiRequest::Pull { reference } => Some(format!("pull {reference}")),
+            UiRequest::Run(spec) => Some(format!("run {}", spec.image)),
+            UiRequest::RunRawCommand { label, .. } => Some(label.clone()),
+            UiRequest::Rebuild { profile, .. } => Some(format!("update {}", profile.source_name)),
+            UiRequest::RebuildBatch { items } => {
+                Some(format!("update {} container(s)", items.len()))
+            }
+            UiRequest::Autostart { .. } => Some("start at login".to_string()),
+            UiRequest::Restore { profile } => Some(format!("restore {}", profile.source_name)),
+            UiRequest::ExportBackups { prefix, .. } => Some(format!("backup {prefix}")),
+            UiRequest::InspectProfiles { .. } => Some("scan updates".to_string()),
+            _ => None,
+        }
+    }
+}
+
 /// Events sent from the worker back to the UI thread.
 pub enum WorkerEvent {
     /// wslc version string (or an error message).
@@ -110,6 +187,24 @@ pub enum WorkerEvent {
     Inspect {
         target: String,
         text: Result<String, String>,
+    },
+    /// Container profiles captured by the update scanner. `errors` carries
+    /// containers that could not be inspected (name + message).
+    Profiles {
+        profiles: Vec<ContainerProfile>,
+        errors: Vec<String>,
+    },
+    /// Backup export result: file path and number of profiles written.
+    BackupsExported {
+        path: String,
+        count: usize,
+        skipped: Vec<String>,
+    },
+    /// Progress of a batch rebuild: how many finished and which one is running.
+    BatchProgress {
+        done: usize,
+        total: usize,
+        current: String,
     },
     /// Output of an `exec` invocation.
     Exec {
@@ -142,6 +237,12 @@ fn is_slow_request(request: &UiRequest) -> bool {
         UiRequest::Action(_)
             | UiRequest::Logs { .. }
             | UiRequest::Inspect { .. }
+            | UiRequest::InspectProfiles { .. }
+            | UiRequest::ExportBackups { .. }
+            | UiRequest::Rebuild { .. }
+            | UiRequest::RebuildBatch { .. }
+            | UiRequest::Autostart { .. }
+            | UiRequest::Restore { .. }
             | UiRequest::Exec { .. }
             | UiRequest::Run(_)
             | UiRequest::RunRawCommand { .. }
@@ -153,11 +254,9 @@ fn is_slow_request(request: &UiRequest) -> bool {
 
 /// Whether periodic snapshot/stats polling should run.
 ///
-/// A hidden window has no observer, so polling it is pure overhead. The
-/// login-autostart sequence is the exception: it needs fresh snapshots to
-/// retire containers and decide when the app may exit.
-fn should_poll(window_visible: bool, autostart_active: bool) -> bool {
-    window_visible || autostart_active
+/// A hidden window has no observer, so polling it is pure overhead.
+fn should_poll(window_visible: bool) -> bool {
+    window_visible
 }
 
 /// FIFO queue for slow requests. `take_next` refuses to hand out work while
@@ -263,6 +362,72 @@ fn run_slow_request(client: &WslcClient, tx: &Sender<WorkerEvent>, request: UiRe
                 .map_err(|e| e.to_string());
             let _ = tx.send(WorkerEvent::Inspect { target, text });
         }
+        UiRequest::InspectProfiles { targets } => {
+            let (profiles, errors) = scan_profiles(client, &targets);
+            let _ = tx.send(WorkerEvent::Profiles { profiles, errors });
+        }
+        UiRequest::ExportBackups {
+            dir,
+            prefix,
+            targets,
+        } => {
+            let label = format!("backup {prefix}");
+            match export_backups(client, &dir, &prefix, &targets) {
+                Ok((path, count, skipped)) => {
+                    let _ = tx.send(WorkerEvent::BackupsExported {
+                        path: path.display().to_string(),
+                        count,
+                        skipped,
+                    });
+                    let _ = tx.send(WorkerEvent::ActionDone {
+                        label,
+                        result: Ok(String::new()),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::ActionDone {
+                        label,
+                        result: Err(e),
+                    });
+                }
+            }
+        }
+        UiRequest::Rebuild {
+            profile,
+            new_image,
+            pull,
+        } => {
+            let label = format!("update {}", profile.source_name);
+            let result = rebuild_container(client, &profile, &new_image, pull);
+            let _ = tx.send(WorkerEvent::ActionDone { label, result });
+        }
+        UiRequest::RebuildBatch { items } => {
+            let label = format!("update {} container(s)", items.len());
+            let result = rebuild_batch(client, tx, &items);
+            let _ = tx.send(WorkerEvent::ActionDone { label, result });
+        }
+        UiRequest::Autostart { names, exit_after } => {
+            let result = start_autostart(client, tx, &names);
+            let should_exit = exit_after && result.is_ok();
+            let _ = tx.send(WorkerEvent::ActionDone {
+                label: "start at login".to_string(),
+                result,
+            });
+            if should_exit {
+                // The window may be hidden and its egui loop asleep, so the
+                // worker cannot rely on a UI frame to honor "quit when up".
+                // Give the event channel a moment to flush, then exit.
+                thread::spawn(|| {
+                    thread::sleep(Duration::from_secs(1));
+                    std::process::exit(0);
+                });
+            }
+        }
+        UiRequest::Restore { profile } => {
+            let label = format!("restore {}", profile.source_name);
+            let result = restore_profile(client, &profile);
+            let _ = tx.send(WorkerEvent::ActionDone { label, result });
+        }
         UiRequest::Exec {
             target,
             command,
@@ -315,6 +480,282 @@ fn run_slow_request(client: &WslcClient, tx: &Sender<WorkerEvent>, request: UiRe
     }
 }
 
+/// Start the containers checked for login autostart.
+///
+/// Runs entirely on the slow lane: egui may be hidden (or not painted yet), so
+/// the sequence cannot depend on snapshots reaching the UI. `wslc list` is
+/// retried because the WSL VM can take a while to come up after login.
+fn start_autostart(
+    client: &WslcClient,
+    tx: &Sender<WorkerEvent>,
+    names: &[String],
+) -> Result<String, String> {
+    if names.is_empty() {
+        return Ok("no containers checked for autostart".to_string());
+    }
+
+    let deadline = Instant::now() + AUTOSTART_WAIT;
+    let containers = loop {
+        match client.list_containers() {
+            Ok(containers) => break containers,
+            Err(e) => {
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "wslc not ready after {}s: {e}",
+                        AUTOSTART_WAIT.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_secs(2));
+            }
+        }
+    };
+
+    let total = names.len();
+    let mut started = 0;
+    let mut already = 0;
+    let mut missing = Vec::new();
+    let mut failed = Vec::new();
+
+    for (index, name) in names.iter().enumerate() {
+        let _ = tx.send(WorkerEvent::BatchProgress {
+            done: index,
+            total,
+            current: name.clone(),
+        });
+
+        match containers.iter().find(|c| c.display_name() == *name) {
+            None => missing.push(name.clone()),
+            Some(container) if container.state().is_running() => already += 1,
+            Some(container) => match client.start_container(&container.target()) {
+                Ok(()) => started += 1,
+                Err(e) => {
+                    let message = e.to_string();
+                    if message.to_ascii_lowercase().contains("already running") {
+                        already += 1;
+                    } else {
+                        failed.push(format!("{name}: {message}"));
+                    }
+                }
+            },
+        }
+    }
+
+    let _ = tx.send(WorkerEvent::BatchProgress {
+        done: total,
+        total,
+        current: String::new(),
+    });
+
+    let mut summary = format!(
+        "autostart: {started} started, {already} already running, {} missing",
+        missing.len()
+    );
+    if !missing.is_empty() {
+        summary.push_str(&format!(" ({})", missing.join(", ")));
+    }
+    if failed.is_empty() {
+        Ok(summary)
+    } else {
+        Err(format!("{summary}; failed: {}", failed.join("; ")))
+    }
+}
+
+/// Inspect containers and convert them into rebuildable profiles.
+///
+/// A single `wslc inspect a b c` is much faster than one process per container,
+/// but one bad target aborts the whole command; on failure this falls back to
+/// per-target inspect so the healthy containers still yield profiles.
+fn scan_profiles(client: &WslcClient, targets: &[String]) -> (Vec<ContainerProfile>, Vec<String>) {
+    let mut profiles = Vec::new();
+    let mut errors = Vec::new();
+
+    match client.inspect_many(targets) {
+        Ok(inspects) => {
+            for inspect in inspects {
+                match ContainerProfile::from_inspect(&inspect) {
+                    Ok(profile) => profiles.push(profile),
+                    Err(e) => errors.push(format!("{}: {e}", inspect.name)),
+                }
+            }
+            if profiles.is_empty() && errors.is_empty() && !targets.is_empty() {
+                errors.push("inspect returned no containers".to_string());
+            }
+        }
+        Err(batch_error) => {
+            for target in targets {
+                match client.inspect(target) {
+                    Ok(raw) => match parse_inspect_output(&raw) {
+                        Ok(inspects) => {
+                            for inspect in inspects {
+                                match ContainerProfile::from_inspect(&inspect) {
+                                    Ok(profile) => profiles.push(profile),
+                                    Err(e) => errors.push(format!("{target}: {e}")),
+                                }
+                            }
+                        }
+                        Err(e) => errors.push(format!("{target}: {e}")),
+                    },
+                    Err(e) => errors.push(format!("{target}: {e}")),
+                }
+            }
+            if profiles.is_empty() && errors.is_empty() {
+                errors.push(batch_error.to_string());
+            }
+        }
+    }
+
+    (profiles, errors)
+}
+
+/// Capture the requested containers and write one backup bundle.
+fn export_backups(
+    client: &WslcClient,
+    dir: &std::path::Path,
+    prefix: &str,
+    targets: &[String],
+) -> Result<(PathBuf, usize, Vec<String>), String> {
+    let (profiles, skipped) = scan_profiles(client, targets);
+    if profiles.is_empty() {
+        return Err(if skipped.is_empty() {
+            "no containers to back up".to_string()
+        } else {
+            format!("backup failed: {}", skipped.join("; "))
+        });
+    }
+    let count = profiles.len();
+    let path = write_bundle(dir, prefix, profiles).map_err(|e| e.to_string())?;
+    Ok((path, count, skipped))
+}
+
+/// Pull (optional) and rebuild one container from its captured profile.
+///
+/// Order matters: the backup is written before the old container is touched,
+/// and a failed run falls back to the old image id. wslc cannot rename, so
+/// stop → remove → run is the only swap path.
+fn rebuild_container(
+    client: &WslcClient,
+    profile: &ContainerProfile,
+    new_image: &str,
+    pull: bool,
+) -> Result<String, String> {
+    let new_image = new_image.trim();
+    if new_image.is_empty() {
+        return Err("new image reference is empty".to_string());
+    }
+
+    if pull {
+        client
+            .pull_image(new_image)
+            .map_err(|e| format!("pull {new_image} failed: {e}"))?;
+    }
+
+    let backup = write_bundle(
+        &crate::wslc::backups_dir(),
+        &format!("auto-{}", profile.source_name),
+        vec![profile.clone()],
+    )
+    .map_err(|e| format!("cannot write pre-update backup: {e}"))?;
+
+    // The container may already be stopped; only the removal result matters.
+    let _ = client.stop_container(&profile.source_name);
+    client
+        .remove_container(&profile.source_name, true)
+        .map_err(|e| format!("cannot remove old container: {e}"))?;
+
+    let mut spec = profile.spec.clone();
+    spec.image = new_image.to_string();
+
+    match client.run_container(&spec) {
+        Ok(output) => Ok(format!(
+            "updated {} → {new_image} (backup {}){}",
+            profile.source_name,
+            backup.display(),
+            if output.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", output.trim())
+            }
+        )),
+        Err(run_error) => {
+            // Roll back to the image the old container actually used, which is
+            // still present locally even if the tag has moved on.
+            let mut rollback = profile.spec.clone();
+            if !profile.image_id.trim().is_empty() {
+                rollback.image = profile.image_id.clone();
+            }
+            match client.run_container(&rollback) {
+                Ok(_) => Err(format!(
+                    "new image failed: {run_error}; rolled back to old image {} (backup {})",
+                    profile.image_id,
+                    backup.display()
+                )),
+                Err(rollback_error) => Err(format!(
+                    "new image failed: {run_error}; rollback failed: {rollback_error}; backup {}",
+                    backup.display()
+                )),
+            }
+        }
+    }
+}
+
+/// Rebuild a batch one container at a time, stopping at the first failure.
+/// Each item goes through [`rebuild_container`], so it still writes its own
+/// `auto-*` backup and rolls back to the old image id if the new run fails.
+fn rebuild_batch(
+    client: &WslcClient,
+    tx: &Sender<WorkerEvent>,
+    items: &[RebuildItem],
+) -> Result<String, String> {
+    let total = items.len();
+    let mut done = 0;
+    for item in items {
+        let _ = tx.send(WorkerEvent::BatchProgress {
+            done,
+            total,
+            current: item.profile.source_name.clone(),
+        });
+        match rebuild_container(client, &item.profile, &item.new_image, false) {
+            Ok(_) => done += 1,
+            Err(e) => {
+                return Err(format!(
+                    "stopped after {done}/{total}; {}: {e}",
+                    item.profile.source_name
+                ));
+            }
+        }
+    }
+    let _ = tx.send(WorkerEvent::BatchProgress {
+        done: total,
+        total,
+        current: String::new(),
+    });
+    Ok(format!("updated {done}/{total} container(s)"))
+}
+
+/// Recreate a container from a backup profile, replacing any existing
+/// container with the same name.
+fn restore_profile(client: &WslcClient, profile: &ContainerProfile) -> Result<String, String> {
+    let _ = client.stop_container(&profile.source_name);
+    let _ = client.remove_container(&profile.source_name, true);
+
+    let mut spec = profile.spec.clone();
+    match client.run_container(&spec) {
+        Ok(_) => Ok(format!("restored {}", profile.source_name)),
+        Err(first) => {
+            // A backup may reference a tag that no longer exists; retry with
+            // the exact image id captured at export time.
+            if profile.image_id.trim().is_empty() {
+                return Err(first.to_string());
+            }
+            spec.image = profile.image_id.clone();
+            client
+                .run_container(&spec)
+                .map(|_| format!("restored {} from {}", profile.source_name, profile.image_id))
+                .map_err(|second| format!("{first}; retry with image id failed: {second}"))
+        }
+    }
+}
+
 /// Mutable worker state that lives across the loop.
 struct Worker {
     client: WslcClient,
@@ -322,8 +763,6 @@ struct Worker {
     auto_refresh: bool,
     /// Whether the window is currently visible to the user.
     window_visible: bool,
-    /// Whether the login-autostart sequence still needs snapshots.
-    autostart_active: bool,
     /// Timestamp of the last periodic poll.
     last_poll: Instant,
     /// Active log-follow stream and the target it belongs to.
@@ -344,7 +783,6 @@ pub fn spawn(ctx: egui::Context) -> WorkerHandle {
             tx: worker_tx.clone(),
             auto_refresh: true,
             window_visible: true,
-            autostart_active: false,
             last_poll: Instant::now(),
             log_stream: None,
             slow: SlowLane::new(client, worker_tx, ctx.clone()),
@@ -391,12 +829,12 @@ pub fn spawn(ctx: egui::Context) -> WorkerHandle {
                 ctx.request_repaint();
             }
 
-            // Periodic snapshot + stats poll. While the window is hidden and
-            // no login-autostart sequence is running, skip wslc entirely.
-            // `update()` still requests a repaint every 500 ms, so tray events
-            // (and the show-window path below) remain responsive.
+            // Periodic snapshot + stats poll. While hidden, skip wslc
+            // entirely: there is no observer, and login autostart runs as a
+            // slow-lane request that does not depend on this poll. Tray
+            // commands are handled natively, so no repaint is required.
             if worker.auto_refresh
-                && should_poll(worker.window_visible, worker.autostart_active)
+                && should_poll(worker.window_visible)
                 && worker.last_poll.elapsed() >= POLL_INTERVAL
             {
                 worker.poll_snapshot();
@@ -483,13 +921,9 @@ impl Worker {
                 self.poll_stats();
             }
             UiRequest::SetAutoRefresh(on) => self.auto_refresh = on,
-            UiRequest::SetPollingContext {
-                window_visible,
-                autostart_active,
-            } => {
+            UiRequest::SetPollingContext { window_visible } => {
                 let became_visible = window_visible && !self.window_visible;
                 self.window_visible = window_visible;
-                self.autostart_active = autostart_active;
                 if became_visible {
                     // Data went stale while hidden; show fresh state at once.
                     self.poll_snapshot();
@@ -520,6 +954,12 @@ impl Worker {
             UiRequest::Action(_)
             | UiRequest::Logs { .. }
             | UiRequest::Inspect { .. }
+            | UiRequest::InspectProfiles { .. }
+            | UiRequest::ExportBackups { .. }
+            | UiRequest::Rebuild { .. }
+            | UiRequest::RebuildBatch { .. }
+            | UiRequest::Autostart { .. }
+            | UiRequest::Restore { .. }
             | UiRequest::Exec { .. }
             | UiRequest::Run(_)
             | UiRequest::RunRawCommand { .. }
@@ -536,39 +976,23 @@ impl Worker {
 /// Kept as a free function taking `&WslcClient` so the slow lane can run it
 /// without borrowing the polling thread's mutable worker state.
 fn run_action(client: &WslcClient, action: Action) -> (String, Result<String, String>) {
+    let label = action.label();
     let unit = |r: anyhow::Result<()>| r.map(|_| String::new()).map_err(|e| e.to_string());
-    match action {
-        Action::Start(t) => (format!("start {t}"), unit(client.start_container(&t))),
-        Action::Stop(t) => (format!("stop {t}"), unit(client.stop_container(&t))),
-        Action::Restart(t) => (format!("restart {t}"), unit(client.restart_container(&t))),
-        Action::Kill(t) => (format!("kill {t}"), unit(client.kill_container(&t))),
-        Action::RemoveContainer(t) => (
-            format!("remove {t}"),
-            unit(client.remove_container(&t, true)),
-        ),
-        Action::PruneContainers => (
-            "prune containers".to_string(),
-            client.prune_containers().map_err(|e| e.to_string()),
-        ),
-        Action::RemoveImage(t) => (format!("rmi {t}"), unit(client.remove_image(&t, true))),
-        Action::PruneImages => (
-            "prune images".to_string(),
-            client.prune_images().map_err(|e| e.to_string()),
-        ),
-        Action::RemoveVolume(t) => (format!("volume remove {t}"), unit(client.remove_volume(&t))),
-        Action::PruneVolumes => (
-            "prune volumes".to_string(),
-            client.prune_volumes().map_err(|e| e.to_string()),
-        ),
-        Action::RemoveNetwork(t) => (
-            format!("network remove {t}"),
-            unit(client.remove_network(&t)),
-        ),
-        Action::PruneNetworks => (
-            "prune networks".to_string(),
-            client.prune_networks().map_err(|e| e.to_string()),
-        ),
-    }
+    let result = match action {
+        Action::Start(t) => unit(client.start_container(&t)),
+        Action::Stop(t) => unit(client.stop_container(&t)),
+        Action::Restart(t) => unit(client.restart_container(&t)),
+        Action::Kill(t) => unit(client.kill_container(&t)),
+        Action::RemoveContainer(t) => unit(client.remove_container(&t, true)),
+        Action::PruneContainers => client.prune_containers().map_err(|e| e.to_string()),
+        Action::RemoveImage(t) => unit(client.remove_image(&t, true)),
+        Action::PruneImages => client.prune_images().map_err(|e| e.to_string()),
+        Action::RemoveVolume(t) => unit(client.remove_volume(&t)),
+        Action::PruneVolumes => client.prune_volumes().map_err(|e| e.to_string()),
+        Action::RemoveNetwork(t) => unit(client.remove_network(&t)),
+        Action::PruneNetworks => client.prune_networks().map_err(|e| e.to_string()),
+    };
+    (label, result)
 }
 
 /// Pretty-print raw JSON; if it doesn't parse, return it unchanged.
@@ -589,7 +1013,6 @@ mod tests {
             UiRequest::SetAutoRefresh(true),
             UiRequest::SetPollingContext {
                 window_visible: true,
-                autostart_active: false,
             },
             UiRequest::StartLogFollow {
                 target: "web".into(),
@@ -598,6 +1021,22 @@ mod tests {
             UiRequest::StopLogFollow,
             UiRequest::Shutdown,
         ]
+    }
+
+    fn sample_profile() -> crate::wslc::ContainerProfile {
+        crate::wslc::ContainerProfile {
+            source_id: "abc".into(),
+            source_name: "web".into(),
+            image: "alpine:latest".into(),
+            image_id: "sha256:0123456789abcdef".into(),
+            created: String::new(),
+            source_running: true,
+            spec: RunSpec {
+                image: "alpine:latest".into(),
+                name: "web".into(),
+                ..Default::default()
+            },
+        }
     }
 
     fn slow_requests() -> Vec<UiRequest> {
@@ -609,6 +1048,28 @@ mod tests {
             },
             UiRequest::Inspect {
                 target: "web".into(),
+            },
+            UiRequest::InspectProfiles {
+                targets: vec!["web".into()],
+            },
+            UiRequest::ExportBackups {
+                dir: std::path::PathBuf::from("."),
+                prefix: "all".into(),
+                targets: vec!["web".into()],
+            },
+            UiRequest::Rebuild {
+                profile: Box::new(sample_profile()),
+                new_image: "alpine:latest".into(),
+                pull: true,
+            },
+            UiRequest::RebuildBatch {
+                items: vec![RebuildItem {
+                    profile: sample_profile(),
+                    new_image: "alpine:latest".into(),
+                }],
+            },
+            UiRequest::Restore {
+                profile: Box::new(sample_profile()),
             },
             UiRequest::Exec {
                 target: "web".into(),
@@ -633,6 +1094,7 @@ mod tests {
                 detach: true,
                 auto_remove: false,
                 publish_all: false,
+                restart: String::new(),
             })),
             UiRequest::RunRawCommand {
                 label: "ps".into(),
@@ -657,6 +1119,23 @@ mod tests {
         for request in slow_requests() {
             assert!(is_slow_request(&request));
         }
+    }
+
+    #[test]
+    fn batch_update_label_counts_items() {
+        let request = UiRequest::RebuildBatch {
+            items: vec![
+                RebuildItem {
+                    profile: sample_profile(),
+                    new_image: "alpine:latest".into(),
+                },
+                RebuildItem {
+                    profile: sample_profile(),
+                    new_image: "alpine:latest".into(),
+                },
+            ],
+        };
+        assert_eq!(request.label().as_deref(), Some("update 2 container(s)"));
     }
 
     #[test]
@@ -687,13 +1166,8 @@ mod tests {
     }
 
     #[test]
-    fn polling_is_paused_only_for_hidden_inactive_windows() {
-        assert!(should_poll(true, false));
-        assert!(should_poll(true, true));
-        assert!(
-            should_poll(false, true),
-            "login autostart still needs snapshots while hidden"
-        );
-        assert!(!should_poll(false, false));
+    fn polling_is_paused_while_hidden() {
+        assert!(should_poll(true));
+        assert!(!should_poll(false));
     }
 }

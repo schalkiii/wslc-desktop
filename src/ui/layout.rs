@@ -4,9 +4,9 @@ use egui::{Align, Layout, RichText};
 
 use crate::app::{
     state_color, stats_key, CommandSortKey, ContainerSortKey, DetailTab, NetworkDialog, PullDialog,
-    RunDialog, Section, VolumeDialog, WslcDesktopApp,
+    RunDialog, Section, UpdateState, VolumeDialog, WslcDesktopApp,
 };
-use crate::poller::{Action, UiRequest};
+use crate::poller::{Action, RebuildItem, UiRequest};
 use crate::wslc::types::relative_time;
 
 use crate::autostart::registered_command;
@@ -63,6 +63,8 @@ impl WslcDesktopApp {
                             self.settings.autostart_silent = silent;
                             if self.settings.autostart_enabled {
                                 self.apply_autostart();
+                            } else {
+                                self.persist_autostart_preferences();
                             }
                         }
                         let mut close_to_tray = self.settings.close_to_tray;
@@ -74,6 +76,7 @@ impl WslcDesktopApp {
                             .changed()
                         {
                             self.settings.close_to_tray = close_to_tray;
+                            self.persist_autostart_preferences();
                         }
                         let mut exit_after = self.settings.exit_after_autostart;
                         if ui
@@ -84,6 +87,15 @@ impl WslcDesktopApp {
                             .changed()
                         {
                             self.settings.exit_after_autostart = exit_after;
+                            self.persist_autostart_preferences();
+                        }
+                        if !self.settings.autostart_enabled
+                            && !self.settings.autostart_containers.is_empty()
+                        {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(0xe0, 0x9a, 0x3a),
+                                "Containers are checked, but Start with Windows is off.",
+                            );
                         }
                         ui.separator();
                         match registered_command() {
@@ -177,6 +189,20 @@ impl WslcDesktopApp {
                     "📦 Containers",
                     self.containers.len(),
                     Some(running),
+                );
+                self.nav_item(
+                    ui,
+                    Section::Updates,
+                    "🔄 Updates",
+                    self.update_count(),
+                    None,
+                );
+                self.nav_item(
+                    ui,
+                    Section::Operations,
+                    "🧾 Operations",
+                    self.operations.len(),
+                    None,
                 );
                 self.nav_item(ui, Section::Images, "🖼 Images", self.images.len(), None);
                 self.nav_item(ui, Section::Volumes, "💾 Volumes", self.volumes.len(), None);
@@ -278,6 +304,8 @@ impl WslcDesktopApp {
     pub(crate) fn central_table(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default().show(ctx, |ui| match self.section {
             Section::Containers => self.container_table(ui),
+            Section::Updates => self.updates_table(ui),
+            Section::Operations => self.operations_table(ui),
             Section::Images => self.image_table(ui),
             Section::Volumes => self.volume_table(ui),
             Section::Networks => self.network_table(ui),
@@ -422,7 +450,7 @@ impl WslcDesktopApp {
                             ("PIDs", Some(CSK::Pids)),
                             ("Created", Some(CSK::Created)),
                             ("Ports", None),
-                            ("Auto", None),
+                            ("Login", None),
                             ("Actions", None),
                         ];
                         for (label, key) in headers {
@@ -564,12 +592,40 @@ impl WslcDesktopApp {
                     });
 
                 ui.add_space(10.0);
-                if ui.button("🧹 Prune stopped containers").clicked() {
-                    self.confirm(
-                        "Remove all stopped containers?".to_string(),
-                        Action::PruneContainers,
-                    );
-                }
+                ui.horizontal(|ui| {
+                    if ui.button("🧹 Prune stopped containers").clicked() {
+                        self.confirm(
+                            "Remove all stopped containers?".to_string(),
+                            Action::PruneContainers,
+                        );
+                    }
+                    if ui
+                        .button("Backup all")
+                        .on_hover_text("Save creation parameters of every container")
+                        .clicked()
+                    {
+                        let targets: Vec<String> =
+                            self.containers.iter().map(|c| c.target()).collect();
+                        let prefix = "all-containers".to_string();
+                        let label = format!("backup {prefix}");
+                        self.send_tracked(
+                            label,
+                            UiRequest::ExportBackups {
+                                dir: crate::wslc::backups_dir(),
+                                prefix,
+                                targets,
+                            },
+                        );
+                        self.show_toast("backing up all containers…", false);
+                    }
+                    if ui
+                        .button("Backups…")
+                        .on_hover_text("Restore a container from a backup")
+                        .clicked()
+                    {
+                        self.backup_dialog = Some(crate::app::BackupDialog::load());
+                    }
+                });
             });
 
         // Apply deferred autostart-checkbox edits.
@@ -578,25 +634,390 @@ impl WslcDesktopApp {
         }
     }
 
+    /// Update center: compare each container's captured image id with the tag
+    /// currently on disk, pull to check the registry, and rebuild in place.
+    fn updates_table(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        let available = self.update_count();
+        let batch_running = self.batch_update_running();
+        ui.horizontal(|ui| {
+            ui.heading("🔄 Container updates");
+            ui.label(
+                RichText::new(if available == 0 {
+                    "no pending rebuilds".to_string()
+                } else {
+                    format!("{available} update(s) available")
+                })
+                .small()
+                .weak(),
+            );
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui
+                .button("Scan now")
+                .on_hover_text(
+                    "Inspect every container once (ports/env/mounts). Fast: one wslc process.",
+                )
+                .clicked()
+            {
+                self.scan_profiles();
+            }
+            if available > 0
+                && ui
+                    .add_enabled(
+                        !batch_running,
+                        egui::Button::new(format!("Update all ({available})")),
+                    )
+                    .on_hover_text(
+                        "Rebuild every container marked update available, one at a time; \
+                         stops at the first failure",
+                    )
+                    .clicked()
+            {
+                let items: Vec<RebuildItem> = self
+                    .containers
+                    .iter()
+                    .filter(|c| self.update_state(c) == UpdateState::UpdateAvailable)
+                    .filter_map(|c| {
+                        let profile = self.profiles.get(c.name.trim_start_matches('/')).cloned()?;
+                        Some(RebuildItem {
+                            new_image: profile.image.clone(),
+                            profile,
+                        })
+                    })
+                    .collect();
+                if !items.is_empty() {
+                    let names = items
+                        .iter()
+                        .map(|item| item.profile.source_name.clone())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.confirm_request(
+                        format!(
+                            "Rebuild {} container(s) with their current tag?\n\n{names}\n\n\
+                             Each one is stopped, removed and recreated with the same ports, \
+                             env and mounts; an auto backup is written first. The batch stops \
+                             at the first failure.",
+                            items.len()
+                        ),
+                        UiRequest::RebuildBatch { items },
+                    );
+                }
+            }
+            if ui
+                .button("Backup all")
+                .on_hover_text("Write every container's creation parameters to a JSON backup")
+                .clicked()
+            {
+                let targets: Vec<String> = self.containers.iter().map(|c| c.target()).collect();
+                let dir = crate::wslc::backups_dir();
+                let prefix = "all-containers".to_string();
+                let label = format!("backup {prefix}");
+                self.send_tracked(
+                    label,
+                    UiRequest::ExportBackups {
+                        dir,
+                        prefix,
+                        targets,
+                    },
+                );
+                self.show_toast("backing up all containers…", false);
+            }
+            if ui.button("Backups…").clicked() {
+                self.backup_dialog = Some(crate::app::BackupDialog::load());
+            }
+        });
+        if !self.profiles_errors.is_empty() {
+            ui.add_space(4.0);
+            ui.colored_label(
+                egui::Color32::from_rgb(0xc0, 0x50, 0x50),
+                RichText::new(format!(
+                    "{} container(s) could not be inspected: {}",
+                    self.profiles_errors.len(),
+                    truncate(&self.profiles_errors.join("; "), 160)
+                ))
+                .small(),
+            )
+            .on_hover_text(self.profiles_errors.join("\n"));
+        }
+
+        struct UpdateRow {
+            id: String,
+            name: String,
+            image: String,
+            state: crate::app::UpdateState,
+            used_id: String,
+            tag_id: String,
+            profile: Option<crate::wslc::ContainerProfile>,
+        }
+        let rows: Vec<UpdateRow> = self
+            .containers
+            .iter()
+            .filter(|c| self.filter_matches(&[&c.name, &c.image]))
+            .map(|c| {
+                let profile = self.profiles.get(c.name.trim_start_matches('/')).cloned();
+                let state = self.update_state(c);
+                let (used_id, tag_id) = match &profile {
+                    Some(p) => (
+                        p.image_id
+                            .strip_prefix("sha256:")
+                            .unwrap_or(&p.image_id)
+                            .chars()
+                            .take(12)
+                            .collect::<String>(),
+                        self.image_for_ref(&p.image)
+                            .map(|i| i.short_id())
+                            .unwrap_or_else(|| "-".to_string()),
+                    ),
+                    None => ("-".to_string(), "-".to_string()),
+                };
+                UpdateRow {
+                    id: c.id.clone(),
+                    name: c.display_name(),
+                    image: c.image.clone(),
+                    state,
+                    used_id,
+                    tag_id,
+                    profile,
+                }
+            })
+            .collect();
+
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if rows.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("No containers to update.").weak());
+                }
+                egui::Grid::new("updates_grid")
+                    .num_columns(4)
+                    .striped(true)
+                    .spacing([12.0, 8.0])
+                    .min_col_width(50.0)
+                    .show(ui, |ui| {
+                        for h in ["Container", "Image", "Status", "Actions"] {
+                            ui.label(RichText::new(h).strong());
+                        }
+                        ui.end_row();
+
+                        for row in rows {
+                            if ui
+                                .selectable_label(
+                                    self.selected_container.as_deref() == Some(row.id.as_str()),
+                                    RichText::new(truncate(&row.name, 24)).strong(),
+                                )
+                                .on_hover_text("Select in the Containers view")
+                                .clicked()
+                            {
+                                self.selected_container = Some(row.id.clone());
+                                self.section = Section::Containers;
+                                self.detail_tab = DetailTab::Logs;
+                            }
+                            ui.label(RichText::new(truncate(&row.image, 32)).weak())
+                                .on_hover_text(&row.image);
+                            ui.colored_label(row.state.color(), row.state.label())
+                                .on_hover_text(format!(
+                                    "Created from: {}\nTag points at: {}",
+                                    row.used_id, row.tag_id
+                                ));
+                            ui.horizontal(|ui| {
+                                let Some(profile) = row.profile.clone() else {
+                                    if ui
+                                        .small_button("Scan")
+                                        .on_hover_text("Scan this container")
+                                        .clicked()
+                                    {
+                                        let target = row.id.clone();
+                                        self.send_tracked(
+                                            "scan updates",
+                                            UiRequest::InspectProfiles {
+                                                targets: vec![target],
+                                            },
+                                        );
+                                    }
+                                    return;
+                                };
+                                if ui
+                                    .small_button("Pull")
+                                    .on_hover_text(format!(
+                                        "Pull {} to check for a newer image",
+                                        profile.image
+                                    ))
+                                    .clicked()
+                                {
+                                    let reference = profile.image.clone();
+                                    let label = format!("pull {reference}");
+                                    self.send_tracked(
+                                        label,
+                                        UiRequest::Pull {
+                                            reference: reference.clone(),
+                                        },
+                                    );
+                                    self.show_toast(format!("pulling {reference}…"), false);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !batch_running,
+                                        egui::Button::new("Update").small(),
+                                    )
+                                    .on_hover_text("Pull, back up and recreate this container")
+                                    .clicked()
+                                {
+                                    self.rebuild_dialog = Some(crate::app::RebuildDialog {
+                                        new_image: profile.image.clone(),
+                                        pull: true,
+                                        profile: profile.clone(),
+                                    });
+                                }
+                                if ui
+                                    .small_button("Copy")
+                                    .on_hover_text("Copy the equivalent wslc run command")
+                                    .clicked()
+                                {
+                                    let preview = profile.spec.preview();
+                                    self.copy_to_clipboard(ui.ctx(), preview);
+                                }
+                                if ui
+                                    .small_button("Backup")
+                                    .on_hover_text("Back up this container")
+                                    .clicked()
+                                {
+                                    let dir = crate::wslc::backups_dir();
+                                    let prefix = profile.source_name.clone();
+                                    let label = format!("backup {prefix}");
+                                    self.send_tracked(
+                                        label,
+                                        UiRequest::ExportBackups {
+                                            dir,
+                                            prefix,
+                                            targets: vec![profile.source_name.clone()],
+                                        },
+                                    );
+                                    self.show_toast("backup requested…", false);
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    /// Activity log for requests sent to the slow lane.
+    fn operations_table(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.heading("🧾 Operations");
+            let running = self.running_operation_count();
+            ui.label(
+                RichText::new(if running == 0 {
+                    "requests run one at a time; newest first".to_string()
+                } else {
+                    format!("{running} running · requests run one at a time")
+                })
+                .small()
+                .weak(),
+            );
+            if ui.button("Clear finished").clicked() {
+                self.operations
+                    .retain(|r| r.status == crate::app::OperationStatus::Running);
+            }
+        });
+        ui.add_space(6.0);
+
+        let now = std::time::Instant::now();
+        let rows: Vec<(String, crate::app::OperationStatus, f64, String)> = self
+            .operations
+            .iter()
+            .rev()
+            .filter(|r| self.filter_matches(&[&r.label, &r.detail]))
+            .map(|r| {
+                let secs = r
+                    .finished
+                    .unwrap_or(now)
+                    .saturating_duration_since(r.started)
+                    .as_secs_f64();
+                (r.label.clone(), r.status, secs, r.detail.clone())
+            })
+            .collect();
+
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if rows.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("No operations yet.").weak());
+                }
+                egui::Grid::new("operations_grid")
+                    .num_columns(4)
+                    .striped(true)
+                    .spacing([14.0, 8.0])
+                    .min_col_width(60.0)
+                    .show(ui, |ui| {
+                        for h in ["Operation", "Status", "Elapsed", "Detail"] {
+                            ui.label(RichText::new(h).strong());
+                        }
+                        ui.end_row();
+                        for (label, status, secs, detail) in rows {
+                            ui.label(RichText::new(truncate(&label, 48)).strong())
+                                .on_hover_text(&label);
+                            let (text, color) = match status {
+                                crate::app::OperationStatus::Running => {
+                                    ("running", egui::Color32::from_rgb(0xe0, 0x9b, 0x2d))
+                                }
+                                crate::app::OperationStatus::Done => {
+                                    ("done", egui::Color32::from_rgb(0x3f, 0xb9, 0x50))
+                                }
+                                crate::app::OperationStatus::Failed => {
+                                    ("failed", egui::Color32::from_rgb(0xc0, 0x50, 0x50))
+                                }
+                            };
+                            ui.colored_label(color, text);
+                            ui.label(format!("{secs:.1}s"));
+                            ui.label(RichText::new(truncate(&detail, 56)).weak())
+                                .on_hover_text(detail);
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
     fn image_table(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         // `pull_ref` is `None` for dangling images (`<none>:<none>`): there is
         // no repository/tag to re-pull, so the button is disabled for them.
-        let rows: Vec<(String, String, String, String, usize, Option<String>)> = self
+        struct ImageRow {
+            reference: String,
+            short_id: String,
+            size: String,
+            created: String,
+            in_use: usize,
+            pull_ref: Option<String>,
+            digest: String,
+        }
+        let rows: Vec<ImageRow> = self
             .images
             .iter()
             .filter(|i| self.filter_matches(&[&i.repository, &i.tag]))
             .map(|i| {
-                let in_use = self.containers.iter().filter(|c| c.uses_image(i)).count();
-                let pull_ref = (!i.repository.is_empty()).then(|| i.reference());
-                (
-                    i.reference(),
-                    i.short_id(),
-                    i.size_display(),
-                    relative_time(i.created),
+                // `wslc images` counts container references per image id; fall
+                // back to name matching for older builds that omit the column.
+                let computed = self.containers.iter().filter(|c| c.uses_image(i)).count();
+                let in_use = if i.containers > 0 {
+                    i.containers as usize
+                } else {
+                    computed
+                };
+                ImageRow {
+                    reference: i.reference(),
+                    short_id: i.short_id(),
+                    size: i.size_display(),
+                    created: relative_time(i.created),
                     in_use,
-                    pull_ref,
-                )
+                    pull_ref: (!i.repository.is_empty()).then(|| i.reference()),
+                    digest: i.digest.clone(),
+                }
             })
             .collect();
 
@@ -621,7 +1042,16 @@ impl WslcDesktopApp {
                         }
                         ui.end_row();
 
-                        for (reference, short_id, size, created, in_use, pull_ref) in rows {
+                        for ImageRow {
+                            reference,
+                            short_id,
+                            size,
+                            created,
+                            in_use,
+                            pull_ref,
+                            digest,
+                        } in rows
+                        {
                             let selected =
                                 self.selected_image.as_deref() == Some(reference.as_str());
                             if ui
@@ -635,7 +1065,12 @@ impl WslcDesktopApp {
                                 self.selected_image = Some(reference.clone());
                                 self.detail_tab = DetailTab::Inspect;
                             }
-                            ui.label(RichText::new(short_id).monospace().weak());
+                            ui.label(RichText::new(short_id).monospace().weak())
+                                .on_hover_text(if digest.is_empty() {
+                                    "digest: (not cached; pull with --digests)".to_string()
+                                } else {
+                                    format!("digest: {digest}")
+                                });
                             ui.label(size);
                             ui.label(created);
                             // In-use status: green count when referenced by ≥1
@@ -1010,8 +1445,9 @@ impl WslcDesktopApp {
             if let Some(cmd) = self.saved_commands.get(index) {
                 let label = format!("run {}", cmd.name);
                 let command = cmd.command.clone();
+                let name = cmd.name.clone();
                 self.send(UiRequest::RunRawCommand { label, command });
-                self.show_toast(format!("running \"{}\"…", cmd.name), false);
+                self.show_toast(format!("running \"{name}\"…"), false);
             }
         }
         if let Some(text) = copy {

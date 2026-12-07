@@ -6,10 +6,12 @@ use std::time::Instant;
 use egui::Color32;
 use serde::{Deserialize, Serialize};
 
-use crate::autostart::LaunchFlags;
+use crate::autostart::{AutostartPreferences, LaunchFlags};
 use crate::poller::{self, Action, UiRequest, WorkerEvent, WorkerHandle};
 use crate::tray::TrayCommand;
-use crate::wslc::{Container, Image, Network, RunSpec, Stat, Volume};
+use crate::wslc::{
+    BackupBundle, Container, ContainerProfile, Image, Network, RunSpec, Stat, Volume,
+};
 
 /// Max samples kept per container for the CPU/memory history plots.
 pub(crate) const MAX_HISTORY: usize = 60;
@@ -90,6 +92,8 @@ impl Default for Settings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Section {
     Containers,
+    Updates,
+    Operations,
     Images,
     Volumes,
     Networks,
@@ -174,17 +178,93 @@ impl StatHistory {
 /// A pending destructive action awaiting confirmation.
 pub(crate) struct ConfirmState {
     pub message: String,
-    pub action: Option<Action>,
+    /// The request to dispatch when the user confirms. Generic so rebuilds and
+    /// restores share the same confirm dialog as lifecycle actions.
+    pub request: Option<UiRequest>,
 }
 
-/// Progress of the `--autostart` (login launch) container start sequence.
-pub(crate) struct AutostartFlow {
-    /// Container display names still to reach the running state.
-    pub pending: Vec<String>,
-    /// Start commands have been issued; now waiting for the containers.
-    pub issued: bool,
-    /// When the sequence began (drives the give-up timeout).
+/// Status of one entry in the Operations log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OperationStatus {
+    Running,
+    Done,
+    Failed,
+}
+
+/// A tracked request shown on the Operations page. Kept in memory only: it is
+/// an activity log, not a durable audit trail.
+pub(crate) struct OperationRecord {
+    pub label: String,
+    pub status: OperationStatus,
     pub started: Instant,
+    pub finished: Option<Instant>,
+    pub detail: String,
+}
+
+/// How a container's image compares with the tag currently on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateState {
+    /// No profile captured yet.
+    Unknown,
+    /// The container runs the image its tag currently points at.
+    UpToDate,
+    /// The tag moved on (e.g. after a pull); recreate to apply it.
+    UpdateAvailable,
+    /// The tag no longer exists locally (removed or never pulled).
+    TagMissing,
+}
+
+impl UpdateState {
+    pub fn label(self) -> &'static str {
+        match self {
+            UpdateState::Unknown => "scan needed",
+            UpdateState::UpToDate => "up to date",
+            UpdateState::UpdateAvailable => "update available",
+            UpdateState::TagMissing => "image missing",
+        }
+    }
+
+    pub fn color(self) -> Color32 {
+        match self {
+            UpdateState::Unknown => Color32::from_rgb(0x9a, 0x9a, 0x9a),
+            UpdateState::UpToDate => Color32::from_rgb(0x3f, 0xb9, 0x50),
+            UpdateState::UpdateAvailable => Color32::from_rgb(0xe0, 0x9b, 0x2d),
+            UpdateState::TagMissing => Color32::from_rgb(0xc0, 0x50, 0x50),
+        }
+    }
+}
+
+/// Detail line for a running batch update.
+fn batch_progress_detail(done: usize, total: usize, current: &str) -> String {
+    if current.is_empty() {
+        format!("{done}/{total} done")
+    } else {
+        format!("{done}/{total} done · running {current}")
+    }
+}
+
+/// The "rebuild container" dialog: pull (optional) and recreate from a profile.
+pub(crate) struct RebuildDialog {
+    pub profile: ContainerProfile,
+    pub new_image: String,
+    pub pull: bool,
+}
+
+/// The backup browser. Entries are loaded from disk when the dialog opens.
+pub(crate) struct BackupDialog {
+    pub entries: Vec<(String, BackupBundle)>,
+}
+
+impl BackupDialog {
+    pub fn load() -> Self {
+        let dir = crate::wslc::backups_dir();
+        Self {
+            entries: crate::wslc::load_bundles(&dir)
+                .into_iter()
+                .map(|(path, bundle)| (path.display().to_string(), bundle))
+                .collect(),
+        }
+    }
 }
 
 /// State for the full "create / run container" wizard.
@@ -203,6 +283,8 @@ pub(crate) struct RunDialog {
     pub cpus: String,
     pub entrypoint: String,
     pub command: String,
+    /// Restart policy (`always`, `unless-stopped`, `on-failure[:N]`).
+    pub restart: String,
     pub detach: bool,
     pub auto_remove: bool,
     pub publish_all: bool,
@@ -216,6 +298,30 @@ impl RunDialog {
             image,
             detach: true,
             ..Default::default()
+        }
+    }
+
+    /// Pre-fill the wizard from a captured profile (backup / rebuild editing).
+    pub fn from_spec(spec: &RunSpec) -> Self {
+        Self {
+            image: spec.image.clone(),
+            name: spec.name.clone(),
+            ports: spec.ports.join(", "),
+            env: spec.env.join(", "),
+            volumes: spec.volumes.join(", "),
+            network: spec.network.clone(),
+            workdir: spec.workdir.clone(),
+            user: spec.user.clone(),
+            hostname: spec.hostname.clone(),
+            memory: spec.memory.clone(),
+            cpus: spec.cpus.clone(),
+            entrypoint: spec.entrypoint.clone(),
+            command: spec.command.clone(),
+            restart: spec.restart.clone(),
+            detach: spec.detach,
+            auto_remove: spec.auto_remove,
+            publish_all: spec.publish_all,
+            save_to_commands: false,
         }
     }
 
@@ -248,6 +354,7 @@ impl RunDialog {
             detach: self.detach,
             auto_remove: self.auto_remove,
             publish_all: self.publish_all,
+            restart: self.restart.trim().to_string(),
         }
     }
 }
@@ -322,6 +429,14 @@ pub struct WslcDesktopApp {
     pub(crate) stats_by_id: HashMap<String, Stat>,
     pub(crate) stats_history: HashMap<String, StatHistory>,
 
+    /// Captured creation parameters, keyed by container id. Populated on
+    /// demand by the Updates scanner / backup export; never polled.
+    pub(crate) profiles: HashMap<String, ContainerProfile>,
+    pub(crate) profiles_scanned: Option<Instant>,
+    pub(crate) profiles_errors: Vec<String>,
+    /// In-memory activity log for the Operations page.
+    pub(crate) operations: VecDeque<OperationRecord>,
+
     pub(crate) section: Section,
     pub(crate) selected_container: Option<String>,
     pub(crate) selected_image: Option<String>,
@@ -350,6 +465,11 @@ pub struct WslcDesktopApp {
     /// `update()` frame (after egui knows the native/OS scale factor). See
     /// `new()` for why it must not be applied there.
     pub(crate) scale_initialized: bool,
+    /// `--silent` was requested; hide the window after eframe's first paint
+    /// (eframe's glow backend always shows the window once it has a frame).
+    pub(crate) silent_launch_pending: bool,
+    /// Number of completed `update()` frames; drives the delayed silent hide.
+    pub(crate) frames_seen: u32,
 
     /// Notification-area icon; `None` when it could not be installed.
     pub(crate) tray: Option<crate::tray::Tray>,
@@ -360,8 +480,6 @@ pub struct WslcDesktopApp {
     /// Whether the window is currently visible; a hidden window throttles the
     /// background snapshot polling (see `poller::SetPollingContext`).
     pub(crate) window_visible: bool,
-    /// Login-launch container start sequence, when `--autostart` was given.
-    pub(crate) autostart_flow: Option<AutostartFlow>,
 
     pub(crate) confirm: Option<ConfirmState>,
     pub(crate) run_dialog: Option<RunDialog>,
@@ -369,62 +487,68 @@ pub struct WslcDesktopApp {
     pub(crate) network_dialog: Option<NetworkDialog>,
     pub(crate) pull_dialog: Option<PullDialog>,
     pub(crate) command_dialog: Option<CommandDialog>,
+    pub(crate) rebuild_dialog: Option<RebuildDialog>,
+    pub(crate) backup_dialog: Option<BackupDialog>,
     pub(crate) toast: Option<Toast>,
 
     pub(crate) snapshot_error: Option<String>,
     pub(crate) last_update: Option<Instant>,
 }
 
-/// One container the login-launch sequence still has to start.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct AutostartStart {
-    /// Display name — the key [`AutostartFlow::pending`] tracks.
-    pub name: String,
-    /// `wslc start` target (the container name, or its id when nameless).
-    pub target: String,
+/// Copy the immediately-saved login preferences into the live settings.
+pub(crate) fn apply_autostart_preferences(
+    settings: &mut Settings,
+    preferences: &AutostartPreferences,
+) {
+    settings.autostart_enabled = preferences.enabled;
+    settings.autostart_silent = preferences.silent;
+    settings.close_to_tray = preferences.close_to_tray;
+    settings.exit_after_autostart = preferences.exit_after_autostart;
+    settings.autostart_containers = preferences.containers.clone();
 }
 
-/// Decide which checked containers still need a `wslc start` on a fresh
-/// snapshot: containers already running are skipped, and checked names that
-/// no longer exist are dropped silently (the container was removed since it
-/// was checked).
-pub(crate) fn plan_autostart_starts(
-    checked: &[String],
-    containers: &[Container],
-) -> Vec<AutostartStart> {
-    let mut starts = Vec::new();
-    for name in checked {
-        match containers.iter().find(|c| c.display_name() == *name) {
-            Some(c) if c.state().is_running() => {}
-            Some(c) => starts.push(AutostartStart {
-                name: name.clone(),
-                target: c.target(),
-            }),
-            None => {}
-        }
+/// Snapshot the login-related settings for immediate persistence.
+pub(crate) fn autostart_preferences_from_settings(settings: &Settings) -> AutostartPreferences {
+    AutostartPreferences {
+        enabled: settings.autostart_enabled,
+        silent: settings.autostart_silent,
+        close_to_tray: settings.close_to_tray,
+        exit_after_autostart: settings.exit_after_autostart,
+        containers: settings.autostart_containers.clone(),
     }
-    starts
 }
 
-/// Retire pending names whose containers are now running — or have vanished
-/// from the snapshot (removed while the app was starting them).
-pub(crate) fn retain_pending_autostarts(pending: &mut Vec<String>, containers: &[Container]) {
-    pending.retain(|name| {
-        containers
-            .iter()
-            .find(|c| c.display_name() == *name)
-            .map(|c| !c.state().is_running())
-            .unwrap_or(false)
-    });
+/// Older builds could persist checked containers while `autostart_enabled`
+/// stayed off (the global checkbox and the per-row checkboxes were easy to
+/// confuse). On the first run without an immediately-saved preference file,
+/// checked containers are treated as an explicit request to start at login.
+pub(crate) fn migrate_legacy_autostart(settings: &mut Settings) -> bool {
+    if settings.autostart_containers.is_empty() {
+        return false;
+    }
+    settings.autostart_enabled = true;
+    settings.close_to_tray = true;
+    true
 }
 
 impl WslcDesktopApp {
     pub fn new(cc: &eframe::CreationContext<'_>, launch_flags: LaunchFlags) -> Self {
         // Load persisted settings (falls back to defaults).
-        let settings: Settings = cc
+        let mut settings: Settings = cc
             .storage
             .and_then(|s| eframe::get_value(s, SETTINGS_KEY))
             .unwrap_or_default();
+
+        // Login preferences are saved synchronously whenever they change, so a
+        // reboot immediately after checking a container cannot lose them the
+        // way eframe's periodic save can. A missing file is the upgrade path
+        // from builds that only persisted the container list in eframe.
+        if let Some(preferences) = crate::autostart::load_preferences() {
+            apply_autostart_preferences(&mut settings, &preferences);
+        } else if migrate_legacy_autostart(&mut settings) {
+            let _ =
+                crate::autostart::save_preferences(&autostart_preferences_from_settings(&settings));
+        }
 
         // Load the saved-command library, seeding the ps1 presets on first run.
         let saved_commands: Vec<SavedCommand> = cc
@@ -459,7 +583,7 @@ impl WslcDesktopApp {
 
         // Install the notification-area icon. Best effort: if the platform
         // refuses, the app simply runs windowed-only.
-        let tray = crate::tray::Tray::install();
+        let tray = crate::tray::Tray::install(cc.egui_ctx.clone());
 
         // Re-write the Run key on every launch when autostart is enabled, so a
         // moved exe path or a changed `--silent` preference never leaves a
@@ -467,24 +591,29 @@ impl WslcDesktopApp {
         if settings.autostart_enabled {
             let _ = crate::autostart::set_enabled(true, settings.autostart_silent);
         }
+        // Keep the immediately-saved copy in sync even when this launch only
+        // read legacy eframe settings.
+        let _ = crate::autostart::save_preferences(&autostart_preferences_from_settings(&settings));
 
-        // Launched by the Run key at login: start the checked containers once
-        // the first snapshot tells us which of them actually exist.
-        let autostart_flow = (launch_flags.autostart && !settings.autostart_containers.is_empty())
-            .then(|| AutostartFlow {
-                pending: settings.autostart_containers.clone(),
-                issued: false,
-                started: Instant::now(),
-            });
+        // Login launches start checked containers on the worker, not through
+        // UI snapshots: a silent window stops receiving egui frames, and the
+        // login sequence must still run.
+        let autostart_names = if launch_flags.autostart {
+            settings.autostart_containers.clone()
+        } else {
+            Vec::new()
+        };
 
-        // Login launches may start hidden. Tell the worker whether it should
-        // poll: a hidden window is idle, but an active autostart sequence needs
-        // snapshots to know when its containers are up.
         let window_visible = !launch_flags.silent;
-        let _ = worker.tx.send(UiRequest::SetPollingContext {
-            window_visible,
-            autostart_active: autostart_flow.is_some(),
-        });
+        let _ = worker
+            .tx
+            .send(UiRequest::SetPollingContext { window_visible });
+        if !autostart_names.is_empty() {
+            let _ = worker.tx.send(UiRequest::Autostart {
+                names: autostart_names,
+                exit_after: settings.exit_after_autostart,
+            });
+        }
 
         Self {
             worker,
@@ -495,6 +624,10 @@ impl WslcDesktopApp {
             networks: Vec::new(),
             stats_by_id: HashMap::new(),
             stats_history: HashMap::new(),
+            profiles: HashMap::new(),
+            profiles_scanned: None,
+            profiles_errors: Vec::new(),
+            operations: VecDeque::new(),
             section: Section::Containers,
             selected_container: None,
             selected_image: None,
@@ -515,34 +648,44 @@ impl WslcDesktopApp {
             command_sort_key: CommandSortKey::default(),
             command_sort_asc: true,
             scale_initialized: false,
+            silent_launch_pending: launch_flags.silent,
+            frames_seen: 0,
             tray,
             quitting: false,
             tray_hint_pending: false,
             window_visible,
-            autostart_flow,
             confirm: None,
             run_dialog: None,
             volume_dialog: None,
             network_dialog: None,
             pull_dialog: None,
             command_dialog: None,
+            rebuild_dialog: None,
+            backup_dialog: None,
             toast: None,
             snapshot_error: None,
             last_update: None,
         }
     }
 
-    /// Send a request to the worker thread.
-    pub(crate) fn send(&self, request: UiRequest) {
+    /// Send a request to the worker thread and, when it is a long operation,
+    /// start an Operations-log entry. Completion is matched by label in
+    /// `drain_events`.
+    pub(crate) fn send(&mut self, request: UiRequest) {
+        if let Some(label) = request.label() {
+            self.begin_operation(label);
+        }
+        self.send_raw(request);
+    }
+
+    fn send_raw(&self, request: UiRequest) {
         let _ = self.worker.tx.send(request);
     }
 
-    /// Re-sync the worker's polling context after a visibility or
-    /// login-autostart state change.
+    /// Re-sync the worker's polling context after a visibility change.
     fn sync_polling_context(&self) {
-        self.send(UiRequest::SetPollingContext {
+        self.send_raw(UiRequest::SetPollingContext {
             window_visible: self.window_visible,
-            autostart_active: self.autostart_flow.is_some(),
         });
     }
 
@@ -557,10 +700,65 @@ impl WslcDesktopApp {
 
     /// Queue a destructive action behind a confirmation dialog.
     pub(crate) fn confirm(&mut self, message: impl Into<String>, action: Action) {
+        self.confirm_request(message, UiRequest::Action(action));
+    }
+
+    /// Queue an arbitrary request behind the same confirmation dialog.
+    pub(crate) fn confirm_request(&mut self, message: impl Into<String>, request: UiRequest) {
         self.confirm = Some(ConfirmState {
             message: message.into(),
-            action: Some(action),
+            request: Some(request),
         });
+    }
+
+    /// Start tracking a request on the Operations page.
+    pub(crate) fn begin_operation(&mut self, label: impl Into<String>) {
+        self.operations.push_back(OperationRecord {
+            label: label.into(),
+            status: OperationStatus::Running,
+            started: Instant::now(),
+            finished: None,
+            detail: String::new(),
+        });
+        while self.operations.len() > 200 {
+            self.operations.pop_front();
+        }
+    }
+
+    /// Send a request and record it in the Operations log. The label is
+    /// derived from the request so completion events can match it.
+    pub(crate) fn send_tracked(&mut self, _label: impl Into<String>, request: UiRequest) {
+        self.send(request);
+    }
+
+    /// Mark the newest matching running record as done/failed.
+    fn finish_operation(&mut self, label: &str, result: &Result<String, String>) {
+        if let Some(record) = self
+            .operations
+            .iter_mut()
+            .rev()
+            .find(|r| r.label == label && r.status == OperationStatus::Running)
+        {
+            record.status = if result.is_ok() {
+                OperationStatus::Done
+            } else {
+                OperationStatus::Failed
+            };
+            record.finished = Some(Instant::now());
+            if let Ok(detail) = result {
+                if !detail.is_empty() {
+                    record.detail = detail.clone();
+                }
+            } else if let Err(error) = result {
+                record.detail = error.clone();
+            }
+        }
+    }
+
+    fn operation_running(&self, label: &str) -> bool {
+        self.operations
+            .iter()
+            .any(|r| r.label == label && r.status == OperationStatus::Running)
     }
 
     /// Toggle dark/light theme and apply immediately.
@@ -576,7 +774,7 @@ impl WslcDesktopApp {
     }
 
     /// Drain all pending worker events into app state.
-    fn drain_events(&mut self, ctx: &egui::Context) {
+    fn drain_events(&mut self) {
         while let Ok(event) = self.worker.rx.try_recv() {
             match event {
                 WorkerEvent::Version(result) => {
@@ -598,8 +796,6 @@ impl WslcDesktopApp {
                     self.snapshot_error = None;
                     self.last_update = Some(Instant::now());
                     self.ensure_valid_selection();
-                    // Fresh container states drive the login-launch sequence.
-                    self.advance_autostart(ctx);
                 }
                 WorkerEvent::Stats(stats) => self.ingest_stats(stats),
                 WorkerEvent::Logs { target, text } => {
@@ -632,10 +828,101 @@ impl WslcDesktopApp {
                         self.exec_output = text.unwrap_or_else(|e| format!("exec error: {e}"));
                     }
                 }
-                WorkerEvent::ActionDone { label, result } => match result {
-                    Ok(_) => self.show_toast(format!("{label} ✓"), false),
-                    Err(e) => self.show_toast(format!("{label} failed: {e}"), true),
-                },
+                WorkerEvent::Profiles { profiles, errors } => {
+                    // Keep only profiles whose container still exists; the
+                    // snapshot may have changed while inspect was running.
+                    let alive: std::collections::HashSet<&str> = self
+                        .containers
+                        .iter()
+                        .map(|c| c.name.trim_start_matches('/'))
+                        .collect();
+                    self.profiles = profiles
+                        .into_iter()
+                        .filter(|p| alive.contains(p.source_name.as_str()))
+                        .map(|p| (p.source_name.clone(), p))
+                        .collect();
+                    self.profiles_errors = errors;
+                    self.profiles_scanned = Some(Instant::now());
+                    let failed = !self.profiles_errors.is_empty();
+                    let detail = if failed {
+                        Err(self.profiles_errors.join("; "))
+                    } else {
+                        Ok(format!("{} container(s) scanned", self.profiles.len()))
+                    };
+                    self.finish_operation("scan updates", &detail);
+                    if failed {
+                        self.show_toast(
+                            format!(
+                                "some containers could not be inspected ({})",
+                                self.profiles_errors.len()
+                            ),
+                            true,
+                        );
+                    }
+                }
+                WorkerEvent::BackupsExported {
+                    path,
+                    count,
+                    skipped,
+                } => {
+                    // Attach the file path to the matching backup operation.
+                    if let Some(record) = self.operations.iter_mut().rev().find(|r| {
+                        r.label.starts_with("backup ")
+                            && matches!(r.status, OperationStatus::Running | OperationStatus::Done)
+                    }) {
+                        record.detail = path.clone();
+                    }
+                    self.show_toast(format!("backed up {count} container(s) → {path}"), false);
+                    if !skipped.is_empty() {
+                        self.show_toast(
+                            format!("backup skipped {}: {}", skipped.len(), skipped.join("; ")),
+                            true,
+                        );
+                    }
+                }
+                WorkerEvent::BatchProgress {
+                    done,
+                    total,
+                    current,
+                } => {
+                    let detail = batch_progress_detail(done, total, &current);
+                    if let Some(record) = self.operations.iter_mut().rev().find(|r| {
+                        r.status == OperationStatus::Running
+                            && r.label.starts_with("update ")
+                            && r.label.contains("container(s)")
+                    }) {
+                        record.detail = detail;
+                    }
+                }
+                WorkerEvent::ActionDone { label, result } => {
+                    self.finish_operation(&label, &result);
+                    let refresh_profiles = label.starts_with("update ")
+                        || label.starts_with("pull ")
+                        || label.starts_with("restore ");
+                    if result.is_ok() {
+                        if label.contains("container(s)") {
+                            // A batch may have rebuilt several containers; drop
+                            // every cached profile so the table cannot keep
+                            // showing "update available" for images that are
+                            // already running. The forced rescan repopulates it.
+                            self.profiles.clear();
+                        } else if let Some(name) = label.strip_prefix("update ") {
+                            // The captured id no longer describes the running
+                            // container; force a fresh scan instead of showing
+                            // a stale "update available" badge.
+                            self.profiles.remove(name);
+                        }
+                    }
+                    match result {
+                        // Backup completion already toasted with the file path.
+                        Ok(_) if label.starts_with("backup ") => {}
+                        Ok(_) => self.show_toast(format!("{label} done"), false),
+                        Err(e) => self.show_toast(format!("{label} failed: {e}"), true),
+                    }
+                    if refresh_profiles {
+                        self.profiles_scanned = None;
+                    }
+                }
                 WorkerEvent::SnapshotError(e) => {
                     self.snapshot_error = Some(e);
                 }
@@ -714,7 +1001,7 @@ impl WslcDesktopApp {
             Section::Images => self.selected_image.clone(),
             Section::Volumes => self.selected_volume.clone(),
             Section::Networks => self.selected_network.clone(),
-            Section::Commands => None,
+            Section::Updates | Section::Operations | Section::Commands => None,
         }
     }
 
@@ -784,6 +1071,83 @@ impl WslcDesktopApp {
             .count()
     }
 
+    /// The image row whose `repository:tag` matches `reference`, comparing
+    /// registry-aware canonical forms.
+    pub(crate) fn image_for_ref(&self, reference: &str) -> Option<&Image> {
+        let want = crate::wslc::types::canonical_image_ref(reference);
+        self.images
+            .iter()
+            .find(|image| crate::wslc::types::canonical_image_ref(&image.reference()) == want)
+    }
+
+    /// Whether the container runs the image its tag currently points at.
+    pub(crate) fn update_state(&self, container: &Container) -> UpdateState {
+        // Keyed by name, not id: list ids are short while inspect ids are full.
+        let name = container.name.trim_start_matches('/');
+        let Some(profile) = self.profiles.get(name) else {
+            return UpdateState::Unknown;
+        };
+        match self.image_for_ref(&profile.image) {
+            None => UpdateState::TagMissing,
+            Some(image) if image.id.trim().is_empty() => UpdateState::Unknown,
+            Some(image) if crate::wslc::types::image_id_matches(&image.id, &profile.image_id) => {
+                UpdateState::UpToDate
+            }
+            Some(_) => UpdateState::UpdateAvailable,
+        }
+    }
+
+    /// Number of containers whose tag has moved on since they were created.
+    pub(crate) fn update_count(&self) -> usize {
+        self.containers
+            .iter()
+            .filter(|c| self.update_state(c) == UpdateState::UpdateAvailable)
+            .count()
+    }
+
+    pub(crate) fn running_operation_count(&self) -> usize {
+        self.operations
+            .iter()
+            .filter(|r| r.status == OperationStatus::Running)
+            .count()
+    }
+
+    /// Whether a batch rebuild is currently queued/running. Used to disable a
+    /// second Update all (and per-row Update) so two batches cannot overlap.
+    pub(crate) fn batch_update_running(&self) -> bool {
+        self.operations.iter().any(|r| {
+            r.status == OperationStatus::Running
+                && r.label.starts_with("update ")
+                && r.label.contains("container(s)")
+        })
+    }
+
+    /// Inspect every container once and cache rebuildable profiles. Runs on
+    /// the slow lane, so 27 containers do not freeze the 2 s snapshot.
+    pub(crate) fn scan_profiles(&mut self) {
+        if self.operation_running("scan updates") {
+            return;
+        }
+        let targets: Vec<String> = self.containers.iter().map(Container::target).collect();
+        self.profiles_scanned = Some(Instant::now());
+        self.profiles_errors.clear();
+        self.send_tracked("scan updates", UiRequest::InspectProfiles { targets });
+    }
+
+    /// Scan when the Updates page is first opened, or after 30 s.
+    pub(crate) fn maybe_scan_profiles(&mut self) {
+        if self.section != Section::Updates || self.containers.is_empty() {
+            return;
+        }
+        let stale = self
+            .profiles_scanned
+            .map(|at| at.elapsed() > std::time::Duration::from_secs(30))
+            .unwrap_or(true);
+        if stale {
+            self.scan_profiles();
+        }
+    }
+
     /// Re-import the `wslc-menu.ps1` presets, appending only those whose name is
     /// not already in the library (user-added and edited entries are preserved).
     pub(crate) fn restore_command_presets(&mut self) {
@@ -813,6 +1177,15 @@ impl WslcDesktopApp {
             Ok(()) => self.show_toast("start with Windows disabled", false),
             Err(e) => self.show_toast(format!("autostart update failed: {e}"), true),
         }
+        self.persist_autostart_preferences();
+    }
+
+    /// Save login-related settings immediately (not on eframe's 30 s autosave).
+    pub(crate) fn persist_autostart_preferences(&mut self) {
+        let preferences = autostart_preferences_from_settings(&self.settings);
+        if let Err(e) = crate::autostart::save_preferences(&preferences) {
+            self.show_toast(format!("autostart settings save failed: {e}"), true);
+        }
     }
 
     /// Whether a container (by display name) is checked for autostart.
@@ -821,21 +1194,38 @@ impl WslcDesktopApp {
     }
 
     /// Check / uncheck a container for autostart (persisted with the settings).
+    ///
+    /// Checking a container also turns on the global login entry: the two used
+    /// to be independent, so users could tick containers and still get nothing
+    /// after a reboot because "Start with Windows" was off.
     pub(crate) fn set_container_autostart(&mut self, name: &str, on: bool) {
         let present = self.container_autostart(name);
         if on && !present {
             self.settings.autostart_containers.push(name.to_string());
+            if !self.settings.autostart_enabled {
+                self.settings.autostart_enabled = true;
+                self.settings.close_to_tray = true;
+                self.apply_autostart();
+                return;
+            }
         } else if !on && present {
             self.settings.autostart_containers.retain(|n| n != name);
         }
+        self.persist_autostart_preferences();
     }
 
     /// Apply tray-icon interactions (left click / context menu).
     fn handle_tray_events(&mut self, ctx: &egui::Context) {
-        let Some(tray) = &self.tray else { return };
-        for command in tray.drain() {
+        let commands = match &self.tray {
+            Some(tray) => tray.drain(),
+            None => return,
+        };
+        for command in commands {
             match command {
                 TrayCommand::ShowWindow => {
+                    if let Some(tray) = &self.tray {
+                        tray.show_window();
+                    }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -846,6 +1236,9 @@ impl WslcDesktopApp {
                     }
                 }
                 TrayCommand::HideWindow => {
+                    if let Some(tray) = &self.tray {
+                        tray.hide_window();
+                    }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                     self.window_visible = false;
                     self.sync_polling_context();
@@ -859,64 +1252,55 @@ impl WslcDesktopApp {
             }
         }
     }
-
-    /// Drive the `--autostart` startup sequence from fresh container snapshots.
-    ///
-    /// First snapshot: issue `wslc start` for every checked container that
-    /// exists and is not already running. Later snapshots: retire names as
-    /// their containers come up; when none are left (or the 180 s give-up
-    /// timeout fires) the sequence finishes — optionally quitting the app.
-    fn advance_autostart(&mut self, ctx: &egui::Context) {
-        let Some(mut flow) = self.autostart_flow.take() else {
-            return;
-        };
-        if !flow.issued {
-            flow.issued = true;
-            let starts = plan_autostart_starts(&flow.pending, &self.containers);
-            flow.pending = starts.iter().map(|start| start.name.clone()).collect();
-            self.autostart_flow = Some(flow);
-            if starts.is_empty() {
-                self.finish_autostart(ctx);
-                return;
-            }
-            for start in starts {
-                self.send(UiRequest::Action(Action::Start(start.target)));
-            }
-            return;
-        }
-
-        // Waiting phase: retire names that are now running (or vanished).
-        retain_pending_autostarts(&mut flow.pending, &self.containers);
-        let timed_out = flow.started.elapsed() > std::time::Duration::from_secs(180);
-        let done = flow.pending.is_empty() || timed_out;
-        self.autostart_flow = Some(flow);
-        if done {
-            self.finish_autostart(ctx);
-        }
-    }
-
-    /// End the login-launch sequence: quit when configured, else just toast.
-    fn finish_autostart(&mut self, ctx: &egui::Context) {
-        self.autostart_flow = None;
-        // The sequence no longer needs snapshots; a hidden window can go idle.
-        self.sync_polling_context();
-        if self.settings.exit_after_autostart {
-            self.quitting = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else {
-            self.show_toast("autostart containers launched", false);
-        }
-    }
 }
 
 impl eframe::App for WslcDesktopApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // Apply the saved UI scale once, on the first frame. By now egui has
         // received the native/OS scale factor, so `set_pixels_per_point` computes
         // the zoom correctly and startup scaling matches a later drag-to-rescale.
         if !self.scale_initialized {
             ctx.set_pixels_per_point(self.settings.ui_scale);
             self.scale_initialized = true;
+        }
+
+        // The tray callbacks need the native handle to restore/close the
+        // window while egui is idle (hidden windows stop getting updates).
+        if let Some(tray) = &self.tray {
+            if let Some(hwnd) = frame_window_handle(frame) {
+                tray.set_window_handle(hwnd);
+            }
+        }
+
+        // A native tray "Quit" posts WM_CLOSE and sets this flag. Consume it
+        // before the close-to-tray check so the close is not canceled.
+        if self
+            .tray
+            .as_ref()
+            .is_some_and(crate::tray::Tray::take_quit_requested)
+        {
+            self.quitting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        // eframe's glow backend always shows the window after its first paint
+        // (to avoid a white flash), even when `with_visible(false)` was asked
+        // for. Hide on the next frame, after that show has happened.
+        self.frames_seen = self.frames_seen.saturating_add(1);
+        if self.silent_launch_pending {
+            if self.frames_seen >= 2 {
+                self.silent_launch_pending = false;
+                if let Some(tray) = &self.tray {
+                    tray.hide_window();
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.window_visible = false;
+                self.sync_polling_context();
+            } else {
+                // Do not wait for the 500 ms status-bar repaint: hide as soon
+                // as the first frame has been painted.
+                ctx.request_repaint();
+            }
         }
 
         // Tray icon interactions (may show/hide the window or request a quit).
@@ -936,7 +1320,7 @@ impl eframe::App for WslcDesktopApp {
             self.tray_hint_pending = true;
         }
 
-        self.drain_events(ctx);
+        self.drain_events();
 
         // Global keyboard shortcuts.
         if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
@@ -947,15 +1331,21 @@ impl eframe::App for WslcDesktopApp {
 
         self.top_bar(ctx);
         self.sidebar(ctx);
+        self.maybe_scan_profiles();
         self.status_bar(ctx);
         // The saved-commands library has no per-item detail; give it the full pane.
-        if self.section != Section::Commands {
+        if !matches!(
+            self.section,
+            Section::Commands | Section::Updates | Section::Operations
+        ) {
             self.detail_panel(ctx);
         }
         self.central_table(ctx);
 
         self.draw_confirm(ctx);
         self.draw_run_dialog(ctx);
+        self.draw_rebuild_dialog(ctx);
+        self.draw_backup_dialog(ctx);
         self.draw_volume_dialog(ctx);
         self.draw_network_dialog(ctx);
         self.draw_pull_dialog(ctx);
@@ -969,6 +1359,10 @@ impl eframe::App for WslcDesktopApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS_KEY, &self.settings);
         eframe::set_value(storage, SAVED_COMMANDS_KEY, &self.saved_commands);
+        // Keep the immediately-saved login copy current as well.
+        let _ = crate::autostart::save_preferences(&autostart_preferences_from_settings(
+            &self.settings,
+        ));
     }
 }
 
@@ -977,6 +1371,22 @@ impl Drop for WslcDesktopApp {
         // Ask the worker to stop any log stream and exit cleanly.
         let _ = self.worker.tx.send(UiRequest::Shutdown);
     }
+}
+
+/// Extract the native HWND from eframe's frame so tray callbacks can act
+/// without waiting for an egui update.
+#[cfg(windows)]
+fn frame_window_handle(frame: &eframe::Frame) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match frame.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn frame_window_handle(_frame: &eframe::Frame) -> Option<isize> {
+    None
 }
 
 /// Register the bundled Noto Sans SC subset so CJK text renders correctly.
@@ -1245,6 +1655,12 @@ mod tests {
     use super::*;
     use ab_glyph::{Font, FontRef};
 
+    #[test]
+    fn batch_progress_detail_reports_current_container() {
+        assert_eq!(batch_progress_detail(0, 3, "web"), "0/3 done · running web");
+        assert_eq!(batch_progress_detail(3, 3, ""), "3/3 done");
+    }
+
     /// The bundled CJK subset must parse with egui's rasterizer (ab_glyph) and
     /// actually contain the Chinese glyphs we use, otherwise Chinese text would
     /// silently fall back to tofu boxes at runtime.
@@ -1305,6 +1721,7 @@ mod tests {
             cpus: String::new(),
             entrypoint: String::new(),
             command: r#" nginx -g "daemon off;" "#.into(),
+            restart: " always ".into(),
             detach: true,
             auto_remove: false,
             publish_all: false,
@@ -1314,6 +1731,7 @@ mod tests {
         assert_eq!(spec.image, "nginx:latest");
         assert_eq!(spec.name, "web");
         assert_eq!(spec.network, "bridge");
+        assert_eq!(spec.restart, "always");
         assert_eq!(spec.env, vec!["TZ=UTC"]);
         assert_eq!(spec.ports, vec!["8080:80"]);
         assert_eq!(spec.command, r#"nginx -g "daemon off;""#);
@@ -1474,53 +1892,6 @@ mod tests {
 
     // ---- login autostart decision logic -------------------------------------
 
-    /// Build a Container from the minimal wslc-shaped JSON the parsers accept.
-    fn sample_container(id: &str, name: &str, state: &str) -> Container {
-        let raw = format!(r#"{{"ID":"{id}","Names":"{name}","State":"{state}"}}"#);
-        serde_json::from_str(&raw).expect("sample container JSON should parse")
-    }
-
-    /// 首帧决策：已运行的跳过、已删除的丢弃、其余映射为 start 目标。
-    #[test]
-    fn plan_autostart_skips_running_and_missing() {
-        let containers = vec![
-            sample_container("aaa111", "web", "running"),
-            sample_container("bbb222", "db", "exited"),
-        ];
-        let checked = ["web".to_string(), "db".to_string(), "ghost".to_string()];
-        let starts = plan_autostart_starts(&checked, &containers);
-        assert_eq!(
-            starts,
-            vec![AutostartStart {
-                name: "db".into(),
-                target: "db".into(),
-            }]
-        );
-    }
-
-    /// 无名容器：display_name 回退短 ID，start 目标取完整 ID。
-    #[test]
-    fn plan_autostart_targets_nameless_container_by_id() {
-        let containers = vec![sample_container("deadbeefcafe", "", "created")];
-        let checked: Vec<String> = containers.iter().map(|c| c.display_name()).collect();
-        let starts = plan_autostart_starts(&checked, &containers);
-        assert_eq!(starts.len(), 1);
-        assert_eq!(starts[0].name, "deadbeefcafe");
-        assert_eq!(starts[0].target, "deadbeefcafe");
-    }
-
-    /// 等待期退役：已运行的与消失的移出 pending，仍在停止的保留。
-    #[test]
-    fn retain_pending_drops_running_and_missing_keeps_stopped() {
-        let containers = vec![
-            sample_container("aaa111", "web", "running"),
-            sample_container("bbb222", "db", "exited"),
-        ];
-        let mut pending = vec!["web".to_string(), "db".to_string(), "ghost".to_string()];
-        retain_pending_autostarts(&mut pending, &containers);
-        assert_eq!(pending, vec!["db".to_string()]);
-    }
-
     /// 旧设置载荷（无 autostart/tray 字段）反序列化必须回落默认值，
     /// 且新字段可完整往返——否则升级会清空用户的勾选名单。
     #[test]
@@ -1542,5 +1913,44 @@ mod tests {
         let back: Settings = serde_json::from_str(&json).expect("settings should deserialize");
         assert!(back.autostart_enabled);
         assert_eq!(back.autostart_containers, vec!["web", "db"]);
+    }
+
+    /// 旧版本只把勾选名单写进 eframe 设置、全局开关仍为关；首次升级时
+    /// 应把“已勾选容器”视为登录启动的明确意图，自动补开全局开关。
+    #[test]
+    fn legacy_checked_containers_enable_global_autostart_once() {
+        let mut settings = Settings {
+            autostart_containers: vec!["web".into()],
+            ..Settings::default()
+        };
+        assert!(!settings.autostart_enabled);
+        assert!(migrate_legacy_autostart(&mut settings));
+        assert!(settings.autostart_enabled);
+        assert!(settings.close_to_tray);
+        assert_eq!(settings.autostart_containers, vec!["web"]);
+    }
+
+    /// 没有勾选任何容器时不得凭空打开开机启动。
+    #[test]
+    fn legacy_migration_keeps_autostart_off_without_containers() {
+        let mut settings = Settings::default();
+        assert!(!migrate_legacy_autostart(&mut settings));
+        assert!(!settings.autostart_enabled);
+    }
+
+    /// 立即落盘的偏好与内存设置必须互相对应，重启后不会丢勾选。
+    #[test]
+    fn autostart_preferences_roundtrip_settings() {
+        let settings = Settings {
+            autostart_enabled: true,
+            autostart_silent: true,
+            autostart_containers: vec!["web".into(), "db".into()],
+            ..Settings::default()
+        };
+        let preferences = autostart_preferences_from_settings(&settings);
+        let mut restored = Settings::default();
+        apply_autostart_preferences(&mut restored, &preferences);
+        assert!(restored.autostart_enabled);
+        assert_eq!(restored.autostart_containers, vec!["web", "db"]);
     }
 }

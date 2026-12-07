@@ -3,6 +3,109 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.2] - 2026-12-07
+
+### Fixed
+
+- **Tray menu Show / Hide / Quit now work while the window is hidden.** Menu
+  events were only drained by `App::update`, but a hidden window stops receiving
+  frames, so the commands sat in the channel forever. Menu handlers now forward
+  commands immediately, restore or hide the native window directly, and force a
+  repaint. Quit is also guaranteed by a two-second fallback exit if the hidden
+  event loop never wakes.
+- **`--silent` now really starts hidden.** eframe's glow backend always shows the
+  window after its first paint; the app now hides it on the next frame. Login
+  launches no longer flash a window.
+- **Login autostart no longer depends on UI snapshots.** The checked-container
+  sequence runs on the slow lane and retries `wslc list` for up to 180 s while
+  WSL comes up. Previously a silent launch hid the window before the first
+  snapshot, so no containers were started.
+- **Checking a container enables "Start with Windows".** The global toggle and
+  the per-row checkboxes were independent; checked containers could still do
+  nothing after a reboot. Checking the first container now writes the Run key,
+  and an upgrade migration treats an existing checked list as intent to enable
+  login start.
+- **Login settings are written immediately** to
+  `%APPDATA%\wslc-desktop\autostart.json` instead of waiting for eframe's
+  periodic save, so a reboot right after checking a container cannot lose it.
+  The containers table header now says `Login` instead of `Auto`.
+
+### Tests
+
+- 75 unit tests: tray menu id mapping, tray icon build, autostart preference
+  round-trip/defaults, legacy migration, and preference/settings mapping.
+
+## [0.4.1] - 2026-12-07
+
+### Added
+
+- **Update all (batch rebuild).** The Updates page can rebuild every container
+  marked `update available` in one action. Items run sequentially on the slow
+  lane, each writes its own `auto-*` backup and rolls back on a failed run; the
+  batch stops at the first failure. The Operations detail shows
+  `done/total · running <container>`, and the batch label is not mistaken for a
+  single container.
+
+### Tests
+
+- 72 unit tests: batch request classification/label and batch progress detail.
+
+## [0.4.0] - 2026-12-07
+
+### Added
+
+- **Container update center (Updates page).** Batch `wslc inspect` captures each
+  container's real image id and creation reference, then compares it with the
+  image id its local tag currently points at: `up to date`, `update available`,
+  `image missing`, or `unknown`. Containers can be pulled individually to check
+  the registry, and rebuilt in place. A rebuild writes an automatic backup,
+  stops and removes the old container, runs the same ports/env/mounts with the
+  new image, and falls back to the old image id if the new run fails. The image
+  tag is editable before rebuilding.
+- **Config backup and restore.** Container creation parameters (image, ports,
+  env, mounts, network, workdir, user, memory, CPU, entrypoint, command,
+  auto-remove, restart policy) are written as a readable JSON bundle under
+  `%APPDATA%\wslc-desktop\backups`. Single-container and all-container exports
+  are available from both the Containers and Updates pages. Backups can be
+  loaded into the Run wizard for editing, or restored in one click (an existing
+  container with the same name is replaced). Updates always write an `auto-*`
+  backup before touching the old container.
+- **Operations page.** Every slow-lane request now leaves a `running / done /
+  failed` record with elapsed time and result, including pull, run, lifecycle
+  actions, rebuild, restore and backup. Finished rows can be cleared.
+- **Restart policy in the Run wizard.** `no` / `always` / `unless-stopped` /
+  `on-failure[:N]` is emitted as `--restart` on wslc builds that support it;
+  `no` omits the flag, keeping wslc 2.x compatible.
+- **Image table details.** Reads the `Containers` count and `Digest` column
+  from `wslc images`; digest is shown on hover and the in-use count prefers
+  wslc's own number over name matching.
+
+### Changed
+
+- `RunSpec` now carries `restart` and is serializable; the wizard's
+  `from_spec` can rebuild a form from a backup.
+- All requests sent to the worker are tracked by `UiRequest::label()`, so
+  completion events and the Operations log share one label.
+
+### Fixed
+
+- `wslc inspect` emits `null` for empty `Mounts`, `Ports`, `Config.Env`,
+  `Config.Cmd` and sometimes `HostConfig`; these are now treated as empty
+  instead of failing the whole profile.
+- Profiles are keyed by container name, not list id: wslc lists short ids while
+  inspect returns full ids, so id keying silently missed every profile.
+- `wslc images --digests` is retried without the flag on builds that reject it,
+  so the image list (and update scan) still refreshes on older wslc versions;
+  the digest is simply unavailable.
+
+### Tests
+
+- 70 unit tests (up from 60): profile reconstruction from real wslc 3 sample
+  JSON (ports/env/mounts/memory/CPU/restart), multi-element entrypoint,
+  null-heavy inspect, quoted command round-trip, restart policy mapping, backup
+  JSON round-trip, filename sanitising, registry-aware image reference
+  canonicalisation, and short/full image-id matching.
+
 ## [0.3.3] - 2026-11-17
 
 ### Added

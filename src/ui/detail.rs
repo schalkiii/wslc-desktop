@@ -40,9 +40,9 @@ impl WslcDesktopApp {
                             .selected_network
                             .clone()
                             .unwrap_or_else(|| "no network selected".to_string()),
-                        // The Commands section hides this panel; keep the match
-                        // exhaustive.
-                        Section::Commands => String::new(),
+                        // Sections without a detail pane hide this panel; keep
+                        // the match exhaustive.
+                        Section::Commands | Section::Updates | Section::Operations => String::new(),
                     };
                     ui.label(RichText::new(format!("— {subject}")).weak());
                 });

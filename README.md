@@ -17,16 +17,19 @@
 | Area | Capabilities |
 | --- | --- |
 | **Containers** | List (incl. stopped, with **live CPU / memory / network I/O / block I/O / PIDs columns** and **click-to-sort headers**), start / stop / restart / kill, delete (forceable), bulk prune, one-click open ports in browser |
-| **Images** | List, **per-image `In Use` status column (click to jump to the containers using it)**, **per-row one-click re-pull of that tag** (`🔄`, updates the image to the latest remote digest; disabled for dangling images), delete, prune, pull from registry (with timeout guard); the Pull dialog bundles **one-click China mirror sources** (1Panel / DaoCloud / 毫秒镜像 / Nanjing University / 轩辕镜像 / rat.dev / dockerpull) that rewrite the registry prefix automatically |
+| **Images** | List, **per-image `In Use` status column (click to jump to the containers using it)**, **image digest on hover**, **per-row one-click re-pull of that tag** (`🔄`, updates the image to the latest remote digest; disabled for dangling images), delete, prune, pull from registry (with timeout guard); the Pull dialog bundles **one-click China mirror sources** (1Panel / DaoCloud / 毫秒镜像 / Nanjing University / 轩辕镜像 / rat.dev / dockerpull) that rewrite the registry prefix automatically |
+| **Updates** | New **Updates** page: compares each container's real image id (from `wslc inspect`) with what its local tag points at, marking `up to date / update available / image missing`; per-container **Pull check**, **one-click rebuild** (auto-backup → stop → remove → run the new image → roll back to the old image id if the run fails), **Update all batch rebuild** (sequential, stop on first failure, auto-backup per container), and an editable image tag before rebuilding; **Backup all** exports every container's config in one file |
+| **Backup & restore** | Container creation parameters (image, ports, env, mounts, network, workdir / user / memory / CPU / entrypoint / command / restart policy) exported as JSON; **load into the Run wizard** for review or **restore in one click** (an existing container with the same name is replaced); backups live in `%APPDATA%\wslc-desktop\backups` and contain env vars, which may include passwords |
+| **Operations** | New **Operations** page: every slow-lane request (pull / run / lifecycle / rebuild / restore / backup) leaves a `running / done / failed` record with elapsed time and result; finished rows can be cleared |
 | **Volumes** | List, delete, create (guest / vhd driver), bulk prune |
 | **Networks** | List, create, delete, bulk prune — neither TUI competitor has this |
-| **Run wizard** | image / name / port mappings / env vars / volume mounts / network / workdir / user / hostname / memory / CPU count / entrypoint / command / detached / auto-remove / publish-all-ports; live `wslc run …` preview you can copy; **Save to Commands** checkbox also stores the command in the library (named after the container, same name overwrites) |
+| **Run wizard** | image / name / port mappings / env vars / volume mounts / network / workdir / user / hostname / memory / CPU count / entrypoint / command / **restart policy (no / always / unless-stopped / on-failure)** / detached / auto-remove / publish-all-ports; live `wslc run …` preview you can copy; **Save to Commands** checkbox also stores the command in the library (named after the container, same name overwrites) |
 | **Detail panel** | Logs (**streaming follow `-f`**, timestamps, reload, copy-all), raw `inspect` JSON, CPU% / memory chart for the selected container, Exec (running containers only) |
 | **Saved Commands** | Save & persist any `wslc run …` command line; one-click run / copy / edit (📝) / delete; **click-to-sort by Name / Description / Command**; seeds **27 homelab container presets** from `wslc-menu.ps1` on first launch; "Restore presets" tops up without overwriting your custom entries; **local preset override**: drop a `presets.local.json` (gitignored, never committed) next to the exe or in the working directory to override builtin presets by name — ideal for personal commands carrying real credentials |
-| **Live monitoring** | Background 2s `wslc stats` poll, scrolling samples for trend charts; container list shows CPU / Mem / Mem% / Net I/O / Block I/O / PIDs directly. **Polling pauses while the window is hidden** (no wslc subprocesses in the tray), resumes with an immediate refresh when shown, and stays on during a login-autostart sequence |
+| **Live monitoring** | Background 2s `wslc stats` poll, scrolling samples for trend charts; container list shows CPU / Mem / Mem% / Net I/O / Block I/O / PIDs directly. **Polling pauses while the window is hidden** (no wslc subprocesses in the tray), resumes with an immediate refresh when shown |
 | **Non-blocking actions** | Long-running calls (`pull` / `run` / lifecycle actions / `logs` / `inspect` / `exec` / create) run in a **serialized slow lane** off the polling thread — a 600 s image pull no longer freezes the 2 s refresh, and actions keep their one-at-a-time ordering |
 | **Experience** | Dark / light theme toggle (persisted), **global UI-scale slider** (top bar `× UI`, 80%–250% live, scales layout + fonts together, defaults to 110%), filter by name / image / driver, danger-action confirmation, result toasts, bottom status bar (counts + live/paused + "updated Ns ago"), state color coding, **bundled CJK font** (Noto Sans SC subset so Chinese command descriptions render instead of tofu boxes), **all icons / symbols bundled** (window icon + action buttons + sort arrows ship with the font, so nothing boxes on any host) |
-| **Autostart & tray** | **Start with Windows** via the per-user `HKCU\…\Run` key (no admin rights), **silent login start** (tray icon only, no window flash), notification-area icon (left-click shows the window; right-click menu: show / hide / quit), **close-to-tray** (the × button hides the window instead of quitting), **per-container autostart checkboxes** in the `Auto` column (checked containers are started when the app itself auto-starts at login), and **quit-after-autostart** (exit once every autostart container is running; 180 s give-up timeout) |
+| **Autostart & tray** | **Start with Windows** via the per-user `HKCU\…\Run` key (no admin rights), **silent login start** (tray icon only, no window flash), notification-area icon (left-click shows the window; right-click menu: show / hide / quit — works while hidden), **close-to-tray** (the × button hides the window instead of quitting), **per-container autostart checkboxes** in the `Login` column (checking any container also enables Start with Windows; the login sequence runs on a background thread), and **quit-after-autostart** (exit once every autostart container is running; 180 s give-up timeout) |
 
 > State mapping (cross-checked against `lazywslc`/`lazywslcontainer` and verified on local wslc 2.9.3.0): `1=Created`, `2=Running`, `3=Exited`, `4=Paused`. wslc ≥3.x reports `State` as a string (`"exited"`) instead of a number; both encodings are accepted.
 > **Known limits**: wslc currently offers no `pause`/`rename`, CVE/SBOM scanning, drag-and-drop volume mounts, or Compose — this tool does not fake those commands.
@@ -35,7 +38,7 @@
 
 ## 🏗️ Architecture
 
-```
+```text
 ┌─────────────────────────────────────────────┐
 │                UI layer (egui/eframe)         │
 │  top_bar · sidebar · resource tables · detail · dialogs │
@@ -63,9 +66,11 @@
 ```
 
 **Key design choices:**
+
 - **The UI never blocks**: every `wslc` subprocess call runs on a background thread and talks to the UI over `std::sync::mpsc`; no tokio.
 - **Two-lane scheduling**: the polling thread only does control work and the 2 s snapshot. Slow requests are queued in a single-flight lane, so a 600 s pull cannot stall the refresh, and actions stay strictly ordered.
-- **An idle tray is truly idle**: while the window is hidden and no login-autostart sequence is running, no wslc subprocess is spawned. `update()` still requests a repaint every 500 ms, so tray clicks stay responsive; showing the window refreshes immediately.
+- **An idle tray is truly idle**: while the window is hidden, no wslc subprocess is spawned. Tray menu events are handled by native callbacks that restore/hide the window directly and request a repaint — they do not depend on the hidden window's `update()` loop. Showing the window refreshes immediately.
+- **Login autostart does not depend on UI frames**: `--autostart` starts checked containers on the background slow lane and waits up to 180 s for `wslc` to become ready, so a silent launch cannot hide the window before the sequence runs.
 - **No console flash**: each subprocess is spawned with `CREATE_NO_WINDOW` (`0x08000000`) on Windows.
 - **Bounded timeouts**: every command has a timeout (default 20s); on timeout it is killed and an error returned, so the UI can't hang.
 - **Reusable backend**: `src/wslc/` has zero dependency on egui and can be reused by a TUI / CLI / tests.
@@ -115,7 +120,7 @@ cargo build --release
 > `--autostart` — start the autostart-checked containers on launch (and honour
 > "quit when they are up"); `--silent` — start hidden, tray icon only.
 > Both are optional; running the exe with no flags is the normal interactive mode.
-
+>
 > **Domestic network note**: the official crates.io CDN can be very slow on some networks. The repo ships a `.cargo/config.toml` that points crates.io at the **rsproxy.cn** mirror (sparse index + crate download). Delete that file if your environment can reach the official source directly.
 >
 > **Release builds (CI)**: pushing a `v*` tag triggers `.github/workflows/release.yml`, which compiles on `windows-latest` using upstream crates.io and publishes `wslc-desktop.exe` as a Release asset.
@@ -124,7 +129,7 @@ cargo build --release
 
 ## 🗂️ Project layout
 
-```
+```text
 wslc-desktop/
 ├── Cargo.toml
 ├── build.rs                    # Embed Windows exe icon (winresource)
@@ -138,7 +143,8 @@ wslc-desktop/
 │   ├── make_icon.py            #   icon generation script (Pillow)
 │   └── make_font.py            #   font subsetting script (fontTools)
 ├── docs/
-│   └── 竞品拆解与技术方案.md      # competitor teardown + architecture/tech-choice design doc (zh)
+│   ├── 竞品拆解与技术方案.md      # competitor teardown + architecture/tech-choice design doc (zh)
+│   └── 功能规划-容器更新与备份.md  # M5: update center / backup-restore / operations plan (zh)
 ├── src/
 │   ├── main.rs                 # eframe entry point + launch-flag parsing
 │   ├── app.rs                  # app state, event loop, top-level layout
@@ -148,6 +154,7 @@ wslc-desktop/
 │   ├── wslc/                   # GUI-agnostic wslc backend
 │   │   ├── client.rs           #   subprocess exec, timeout, header stripping
 │   │   ├── commands.rs         #   wslc command wrappers
+│   │   ├── profile.rs          #   inspect → config snapshot / backup JSON / restore
 │   │   ├── types.rs            #   serde data models + state enum + unit conversion
 │   │   └── mod.rs
 │   └── ui/                     # egui rendering (all WslcDesktopApp impls)
@@ -164,11 +171,14 @@ wslc-desktop/
 | Project | Language | Form | GUI | Live monitoring |
 | --- | --- | --- | --- | --- |
 | **wslc-desktop** | Rust | Native window | ✅ | ✅ CPU/memory charts |
+| DockerCopilot | Go | Web (NAS Docker) | ✅ | ❌ |
 | lazywslc | Rust | Terminal TUI | ❌ | Partial |
 | lazywslcontainer | Go (bubbletea) | Terminal TUI | ❌ | Partial |
 | Docker Desktop | Multi | Electron | ✅ | ✅ (but not for wslc) |
 
-See [`docs/竞品拆解与技术方案.md`](docs/竞品拆解与技术方案.md) for the full teardown.
+> DockerCopilot manages Docker containers on a NAS (through `docker.sock`) and knows nothing about wslc. This project borrows its update-center / config-backup / operation-progress product lines, but implements them on top of wslc's `inspect` + `run` capabilities.
+
+See [`docs/竞品拆解与技术方案.md`](docs/竞品拆解与技术方案.md) and [`docs/功能规划-容器更新与备份.md`](docs/功能规划-容器更新与备份.md) for the full teardown.
 
 ---
 
@@ -194,18 +204,34 @@ See [`docs/竞品拆解与技术方案.md`](docs/竞品拆解与技术方案.md)
   - Top-bar `× UI` slider for **global UI scaling** (80%–250%, defaults to 110%), scaling layout + fonts together and persisting.
 - **M3 (2026-11-14)**:
   - **Start with Windows** via the per-user Run key (no admin rights), with a **silent login mode** that boots straight to the tray — no window flash.
-  - Notification-area icon: left-click shows the window; right-click menu with show / hide / quit.
+  - Notification-area icon: left-click shows the window; right-click menu with show / hide / quit, working while hidden.
   - **Close-to-tray**: the × button hides the window (background polling pauses until the window is shown again); quit via the tray menu.
-  - **Per-container autostart checkboxes** (`Auto` column): checked containers are started when the app itself is auto-started at login.
+  - **Per-container autostart checkboxes** (`Login` column): checked containers are started when the app itself is auto-started at login; checking any container also enables Start with Windows.
   - **Quit-after-autostart** option: the app exits on its own once every autostart container is running (180 s give-up timeout).
 - **M4 (2026-11-16)**:
   - **Two-lane worker**: long-running wslc calls moved to a serialized slow lane, so a 600 s `pull` no longer freezes the 2 s snapshot refresh.
-  - **Idle tray polling**: no wslc subprocesses while the window is hidden; immediate refresh when shown; polling stays active during the login-autostart sequence.
+  - **Idle tray polling**: no wslc subprocesses while the window is hidden; immediate refresh when shown.
+- **M5 (2026-12-07)**:
+  - **Container update center**: batch `wslc inspect` captures real image ids, compares them with local tags; Pull-to-check, per-container rebuild, automatic pre-update backup, rollback on failure.
+  - **Config backup / restore**: ports, env, mounts, network, resource limits, entrypoint / command, restart policy as JSON; load into the wizard or restore in one click.
+  - **Operations log**: running / done / failed plus elapsed time for slow-lane requests.
+  - Run wizard supports **`--restart`** (wslc ≥3.x); image table shows the `Containers` count and digest.
+- **M5.2 (2026-12-07)**:
+  - **Update all batch rebuild**: rebuilds every `update available` container one at a time, with an auto backup before each, stopping at the first failure; Operations shows `done/total + current container`.
+- **M5.3 (2026-12-07)**:
+  - **Tray menu fixed**: show / hide / quit now run from native menu callbacks and work while the window is hidden; quit has a 2 s fallback exit.
+  - **Silent startup fixed**: `--silent` hides after the first painted frame, so eframe cannot leave a visible/minimized window behind.
+  - **Login autostart fixed**: checked containers start on the background slow lane, waiting up to 180 s for wslc, independent of UI frames.
+  - **Immediate autostart persistence**: login settings go to `%APPDATA%\wslc-desktop\autostart.json`; checking a container enables Start with Windows, and existing checked lists migrate automatically.
 
 ---
 
 ## 🛣️ Roadmap
 
+- Check remote digests without pulling (registry v2 API, with mirror tokens) to cut update-check traffic.
+- Scheduled checks (daily / after login) with a sidebar badge; never auto-rebuild.
+- Image cleanup suggestions: list images that are safe to delete (no container reference + old digest), not just dangling prune.
+- Container clone (new name + same config) — wslc has no rename, so cloning sidesteps the same-name rebuild limit.
 - Log regex search / highlight (front-end text match; wslc has no stream filter).
 - Saved-Commands grouping / tags / import-export (currently a flat list).
 - MSI packaging (cargo-wix, see lazywslc `wix/`).

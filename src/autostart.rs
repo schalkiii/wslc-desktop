@@ -13,7 +13,9 @@
 //! checked for autostart are started too); `--silent` keeps the window hidden
 //! at login, leaving only the tray icon.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 /// Registry value name under the per-user Run key.
 const RUN_VALUE: &str = "wslc-desktop";
@@ -43,6 +45,65 @@ pub fn parse_launch_flags(args: impl Iterator<Item = String>) -> LaunchFlags {
         }
     }
     flags
+}
+
+/// The login-autostart settings that must survive a reboot even when the app
+/// was killed before eframe's periodic save ran. Written to
+/// `%APPDATA%\wslc-desktop\autostart.json` on every change.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AutostartPreferences {
+    pub enabled: bool,
+    pub silent: bool,
+    pub close_to_tray: bool,
+    pub exit_after_autostart: bool,
+    pub containers: Vec<String>,
+}
+
+impl Default for AutostartPreferences {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            silent: true,
+            close_to_tray: true,
+            exit_after_autostart: false,
+            containers: Vec::new(),
+        }
+    }
+}
+
+/// Path of the immediately-saved autostart preferences.
+pub fn preferences_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return PathBuf::from(appdata)
+                .join("wslc-desktop")
+                .join("autostart.json");
+        }
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("autostart.json")))
+        .unwrap_or_else(|| PathBuf::from("autostart.json"))
+}
+
+/// Read the immediately-saved preferences. `None` means the file does not
+/// exist yet (first run or an older build), so eframe settings stay in charge.
+pub fn load_preferences() -> Option<AutostartPreferences> {
+    let text = std::fs::read_to_string(preferences_path()).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Persist preferences synchronously. The caller decides whether a write
+/// failure is worth surfacing in the UI.
+pub fn save_preferences(preferences: &AutostartPreferences) -> anyhow::Result<()> {
+    let path = preferences_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_string_pretty(preferences)?;
+    std::fs::write(path, text)?;
+    Ok(())
 }
 
 /// The exact command line written to the Run key.
@@ -99,7 +160,7 @@ pub fn registered_command() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_launch_flags, run_key_command};
+    use super::{parse_launch_flags, run_key_command, AutostartPreferences};
     use std::path::Path;
 
     /// 只识别 `--autostart` / `--silent`；其他参数一律忽略。
@@ -133,5 +194,29 @@ mod tests {
             run_key_command(exe, true),
             r#""C:\Program Files\wslc desktop\wslc-desktop.exe" --autostart --silent"#
         );
+    }
+
+    /// 自启动偏好必须能无损往返 JSON（重启前立即落盘的就是这份数据）。
+    #[test]
+    fn autostart_preferences_roundtrip() {
+        let prefs = AutostartPreferences {
+            enabled: true,
+            silent: false,
+            close_to_tray: true,
+            exit_after_autostart: true,
+            containers: vec!["web".into(), "db".into()],
+        };
+        let text = serde_json::to_string(&prefs).expect("serialize preferences");
+        let back: AutostartPreferences = serde_json::from_str(&text).expect("parse preferences");
+        assert_eq!(prefs, back);
+    }
+
+    /// 旧文件缺字段时必须回落到安全默认值，而不是解析失败。
+    #[test]
+    fn autostart_preferences_default_missing_fields() {
+        let prefs: AutostartPreferences = serde_json::from_str("{}").expect("empty object");
+        assert_eq!(prefs, AutostartPreferences::default());
+        assert!(prefs.silent, "silent login start defaults on");
+        assert!(prefs.close_to_tray, "close to tray defaults on");
     }
 }

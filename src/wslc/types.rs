@@ -92,6 +92,36 @@ fn parse_wslc_time(text: &str) -> i64 {
     text.trim().parse::<i64>().unwrap_or(0)
 }
 
+/// 反序列化计数：≥3.x 的 `Containers` 是 `"0"` 字符串，≤2.x 可能是数字。
+fn de_u32_any<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+
+    impl serde::de::Visitor<'_> for Visitor {
+        type Value = u32;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a count or a numeric string")
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<u32, E> {
+            Ok(v.min(u32::MAX as u64) as u32)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<u32, E> {
+            Ok(v.clamp(0, i64::from(u32::MAX)) as u32)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<u32, E> {
+            Ok(v.trim().parse().unwrap_or(0))
+        }
+    }
+
+    deserializer.deserialize_any(Visitor)
+}
+
 /// 反序列化镜像大小：≤2.x 是字节数，≥3.x 是 `"210MB"`/`"N/A"` 这类字符串。
 fn de_byte_size<'de, D>(deserializer: D) -> Result<u64, D::Error>
 where
@@ -356,6 +386,43 @@ fn normalize_image_ref(reference: &str) -> String {
     s
 }
 
+/// Canonicalize an image reference while **keeping the registry host**, unlike
+/// [`normalize_image_ref`]. Used to compare a container's `Config.Image`
+/// (`docker.1panel.live/qdtoday/qd`) with an `wslc images` row
+/// (`docker.1panel.live/qdtoday/qd:latest`) without collapsing distinct
+/// mirrors onto the same name.
+pub fn canonical_image_ref(reference: &str) -> String {
+    let mut s = reference.trim().to_string();
+    for scheme in ["https://", "http://"] {
+        if let Some(rest) = s.strip_prefix(scheme) {
+            s = rest.to_string();
+        }
+    }
+    // A digest reference (`repo@sha256:…`) is not a tag; compare the repo part.
+    if let Some((repo, _digest)) = s.split_once('@') {
+        s = repo.to_string();
+    }
+    if let Some(rest) = s.strip_prefix("docker.io/") {
+        s = rest.to_string();
+        if let Some(rest) = s.strip_prefix("library/") {
+            s = rest.to_string();
+        }
+    }
+    let last = s.rsplit('/').next().unwrap_or(s.as_str());
+    if !last.contains(':') {
+        s = format!("{s}:latest");
+    }
+    s
+}
+
+/// Whether two image ids refer to the same image. One side may be a 12-char
+/// short id and the other a full `sha256:…` digest.
+pub fn image_id_matches(a: &str, b: &str) -> bool {
+    let a = a.trim().strip_prefix("sha256:").unwrap_or(a.trim());
+    let b = b.trim().strip_prefix("sha256:").unwrap_or(b.trim());
+    !a.is_empty() && !b.is_empty() && (a == b || a.starts_with(b) || b.starts_with(a))
+}
+
 /// An image row from `wslc images --format json`.
 ///
 /// 兼容两代 schema：≤2.x 数字 `Created`/`Size`；≥3.x 键名 `ID`/`CreatedAt`，
@@ -377,6 +444,12 @@ pub struct Image {
         deserialize_with = "de_unix_time"
     )]
     pub created: i64,
+    /// ≥3.x 的 `Digest`（`--digests` 时才填充；未拉取摘要时为 `"<none>"`）。
+    #[serde(default, rename = "Digest")]
+    pub digest: String,
+    /// 使用该镜像的容器数量（≥3.x 的 `Containers`，如 `"1"`）。
+    #[serde(default, rename = "Containers", deserialize_with = "de_u32_any")]
+    pub containers: u32,
 }
 
 impl Image {
@@ -615,6 +688,8 @@ mod tests {
             tag: "latest".into(),
             size: 0,
             created: 0,
+            digest: String::new(),
+            containers: 0,
         };
 
         let mk = |image: &str| Container {
@@ -695,6 +770,8 @@ mod tests {
         assert_eq!(i.size, 210 * 1024 * 1024);
         assert!(i.created > 0);
         assert_eq!(i.reference(), "docker.1panel.live/x/y:latest");
+        assert_eq!(i.containers, 1);
+        assert_eq!(i.digest, "<none>");
     }
 
     /// ≤2.x 数字 Size / Created 仍兼容。
@@ -777,6 +854,8 @@ mod tests {
             tag: String::new(),
             size: 0,
             created: 0,
+            digest: String::new(),
+            containers: 0,
         };
         assert_eq!(image.short_id(), "0123456789ab");
         // repository 为空时 reference 回退短 ID。
@@ -827,5 +906,37 @@ mod tests {
         assert_eq!(norm("nginx:8080"), "nginx:8080");
         // 命名空间镜像保留 path（仅剥 host）。
         assert_eq!(norm("ghcr.io/owner/repo:tag"), "owner/repo:tag");
+    }
+
+    /// canonical_image_ref 与 normalize 不同：保留 registry host，避免把
+    /// docker.1panel.live 的镜像和 ghcr.io 的同名镜像混为一谈。
+    #[test]
+    fn canonical_ref_keeps_registry_and_defaults_tag() {
+        assert_eq!(
+            super::canonical_image_ref("docker.1panel.live/qdtoday/qd"),
+            "docker.1panel.live/qdtoday/qd:latest"
+        );
+        assert_eq!(
+            super::canonical_image_ref("docker.1panel.live/qdtoday/qd:latest"),
+            "docker.1panel.live/qdtoday/qd:latest"
+        );
+        assert_eq!(super::canonical_image_ref("nginx"), "nginx:latest");
+        assert_eq!(
+            super::canonical_image_ref("docker.io/library/nginx:latest"),
+            "nginx:latest"
+        );
+        assert_eq!(
+            super::canonical_image_ref("ghcr.io/a/b@sha256:abc"),
+            "ghcr.io/a/b:latest"
+        );
+    }
+
+    #[test]
+    fn image_ids_match_short_and_full_forms() {
+        let full = "sha256:e7fbff9b5e962fd3666deb9b3406b3d436c2b51703eacb509ccca98317164f16";
+        assert!(super::image_id_matches("e7fbff9b5e96", full));
+        assert!(super::image_id_matches(full, "e7fbff9b5e96"));
+        assert!(!super::image_id_matches("000000000000", full));
+        assert!(!super::image_id_matches("", full));
     }
 }
