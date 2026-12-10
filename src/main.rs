@@ -33,10 +33,6 @@ fn window_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result<()> {
-    // Reap `wslc.exe` children when the GUI exits, even on the forced
-    // `process::exit` path used by the tray Quit fallback.
-    wslc::install_child_reaper();
-
     let flags = autostart::parse_launch_flags(std::env::args().skip(1));
 
     let native_options = eframe::NativeOptions {

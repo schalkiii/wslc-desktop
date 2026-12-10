@@ -226,9 +226,12 @@ See [`docs/竞品拆解与技术方案.md`](docs/竞品拆解与技术方案.md)
 - **M5.4 (2026-12-10)**:
   - **Tray hide no longer burns a core**: `SW_HIDE` makes eframe/glow repaint continuously at ~92% of one core; hiding now uses `WS_EX_TOOLWINDOW` + minimize, dropping tray-idle CPU below 0.3% and removing the taskbar entry.
   - **Faster tray quit**: fallback shortened from 2 s to 750 ms; measured menu quit exits in ~0.4 s.
-  - **No orphaned log streams**: a kill-on-close Job Object owns every `wslc.exe` child and `LogStream` kills on drop; forced GUI exit leaves zero `wslc logs -f` behind.
+  - **No orphaned log streams**: each `wslc logs -f` gets its own kill-on-close Job Object and `LogStream` kills on drop; the job never covers the GUI or foreground `wslc run`, so forced GUI exit leaves zero log children and containers keep running.
   - **Polling cadence split**: snapshots 2 s → 5 s, `wslc stats` 2 s → 10 s. A single stats call takes ~2 s, so it used to starve the polling thread.
   - **Build output moved off C:**: local `CARGO_TARGET_DIR=Z:\rust_target` (machine-local only; CI still builds normally).
+- **M5.5 (2026-12-11)**:
+  - **Container-safe exit cleanup**: the kill-on-close Job Object is per `wslc logs -f` stream only; the GUI and foreground `wslc run` are outside it, so quitting never stops containers. Force-kill test left 0 `wslc` children and all 7 containers `running`.
+  - **Minimize pauses polling**: manual minimize now stops snapshot/stats subprocesses (0 `wslc` spawns and 0.000 s CPU over 20 s); restore refreshes immediately.
 
 ---
 

@@ -3,6 +3,26 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.4] - 2026-12-11
+
+### Fixed
+
+- **Exiting the GUI no longer risks stopping containers.** The kill-on-close
+  Job Object is now created per `LogStream` and contains only that
+  `wslc logs -f` child. The GUI process and foreground `wslc run` are
+  deliberately outside it, so Quit / crash / Task Manager kill cannot take a
+  container down. Verified by force-killing the GUI: zero `wslc` children
+  remained and all seven containers stayed `running`.
+- **Manual minimize now pauses polling.** The effective polling gate is
+  visible + not silent-starting + not minimized. A minimized window spawned
+  zero `wslc` processes and burned 0.000 s CPU over 20 s; restoring it
+  triggers an immediate snapshot.
+
+### Tests
+
+- 78 unit tests, including a kill-on-close Job Object test that spawns a
+  long-lived child and verifies the job reaps it.
+
 ## [0.4.3] - 2026-12-10
 
 ### Fixed
@@ -16,10 +36,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   it restores the taskbar style and un-minimizes.
 - **Tray Quit exits immediately.** The native fallback is now 750 ms instead
   of 2 s; a real menu click ends the process in ~0.4 s.
-- **Quit no longer leaves `wslc logs -f` orphans.** A kill-on-close Job Object
-  now owns every child, and `LogStream` kills its child on drop. Fifteen
-  orphaned `wslc.exe logs -f` processes from earlier forced exits were found
-  and reaped; a forced kill of the GUI now leaves zero.
+- **Quit no longer leaves `wslc logs -f` orphans.** Each log stream gets its
+  own kill-on-close Job Object, and `LogStream` kills its child on drop. The
+  job is scoped to the stream only — the GUI process and foreground
+  `wslc run` are deliberately outside it, so exiting the manager never stops
+  a container. Fifteen orphaned `wslc.exe logs -f` processes from earlier
+  forced exits were found and reaped; a forced kill of the GUI now leaves
+  zero `wslc` children while all containers stay `running`.
 - **Polling no longer starves itself.** `wslc stats` takes ~2 s of wall time
   but was called on every 2 s snapshot. Snapshots now run every 5 s and stats
   every 10 s on independent deadlines; actions still refresh both immediately.

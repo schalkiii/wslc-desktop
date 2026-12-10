@@ -485,6 +485,9 @@ pub struct WslcDesktopApp {
     /// Whether the window is currently visible; a hidden window throttles the
     /// background snapshot polling (see `poller::SetPollingContext`).
     pub(crate) window_visible: bool,
+    /// Effective polling gate: visible, not silent-starting, and not minimized.
+    /// Manual minimize must stop `wslc` churn just like tray Hide.
+    pub(crate) poll_visible: bool,
 
     pub(crate) confirm: Option<ConfirmState>,
     pub(crate) run_dialog: Option<RunDialog>,
@@ -659,6 +662,7 @@ impl WslcDesktopApp {
             quitting: false,
             tray_hint_pending: false,
             window_visible,
+            poll_visible: window_visible,
             confirm: None,
             run_dialog: None,
             volume_dialog: None,
@@ -690,8 +694,19 @@ impl WslcDesktopApp {
     /// Re-sync the worker's polling context after a visibility change.
     fn sync_polling_context(&self) {
         self.send_raw(UiRequest::SetPollingContext {
-            window_visible: self.window_visible,
+            window_visible: self.poll_visible,
         });
+    }
+
+    /// Recompute the effective polling gate. A manually minimized window has no
+    /// observer, so it must stop spawning `wslc` just like tray Hide.
+    fn sync_poll_visibility(&mut self, ctx: &egui::Context) {
+        let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
+        let effective = self.window_visible && !minimized && !self.silent_launch_pending;
+        if effective != self.poll_visible {
+            self.poll_visible = effective;
+            self.sync_polling_context();
+        }
     }
 
     /// Show a transient status message.
@@ -1245,6 +1260,7 @@ impl WslcDesktopApp {
                         tray.hide_window();
                     }
                     self.window_visible = false;
+                    self.poll_visible = false;
                     self.sync_polling_context();
                 }
                 TrayCommand::Quit => {
@@ -1298,6 +1314,7 @@ impl eframe::App for WslcDesktopApp {
                     tray.hide_window();
                 }
                 self.window_visible = false;
+                self.poll_visible = false;
                 self.sync_polling_context();
             } else {
                 // Do not wait for the 500 ms status-bar repaint: hide as soon
@@ -1321,9 +1338,14 @@ impl eframe::App for WslcDesktopApp {
                 tray.hide_window();
             }
             self.window_visible = false;
+            self.poll_visible = false;
             self.sync_polling_context();
             self.tray_hint_pending = true;
         }
+
+        // Manual minimize also stops polling; restore triggers an immediate
+        // snapshot in the worker.
+        self.sync_poll_visibility(ctx);
 
         self.drain_events();
 

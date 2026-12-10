@@ -243,11 +243,18 @@ wslc-desktop/
   - **托盘隐藏不再满载空转**：`SW_HIDE` 会让 eframe/glow 以约一个核心持续重绘；
     改为 `WS_EX_TOOLWINDOW` + 最小化，托盘驻留 CPU 从 ~92% 降到 <0.3%，任务栏也不留图标。
   - **托盘退出更快**：Quit 兜底从 2s 缩短到 750ms；实测真实菜单点击约 0.4s 结束进程。
-  - **不再残留日志流**：用 kill-on-close 的 Job Object 托管所有 `wslc.exe` 子进程，
-    `LogStream` 在 Drop 时也会 kill；强制结束 GUI 后不留下任何 `wslc logs -f`。
+  - **不再残留日志流**：每个 `wslc logs -f` 单独放进 kill-on-close 的 Job Object，
+    `LogStream` 在 Drop 时也会 kill；Job 不覆盖 GUI 进程和前台 `wslc run`，
+    所以强制结束 GUI 只会清理日志子进程，容器继续运行。
   - **轮询降频**：快照 2s → 5s，`wslc stats` 2s → 10s；`wslc stats` 单次约 2 秒，
     原先会占满轮询线程，现在列表和 stats 分开计时。
   - **构建目录外迁**：本机 `CARGO_TARGET_DIR=Z:\rust_target`，不再往 C 盘写 target。
+- **M5.5（2026-12-11）**：
+  - **退出清理不碰容器**：kill-on-close 的 Job Object 只包每个 `wslc logs -f` 流，
+    GUI 和前台 `wslc run` 都在 Job 外；托盘 Quit / 强杀不会停容器。实测强杀后
+    `wslc` 子进程 0，7 个容器仍全部 `running`。
+  - **最小化暂停轮询**：手动最小化后不再启动快照 / stats 子进程（20 秒 0 个
+    `wslc`、0.000 秒 CPU），恢复窗口立即刷新。
 
 ---
 

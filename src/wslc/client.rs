@@ -28,6 +28,10 @@ const SLOW_TIMEOUT: Duration = Duration::from_secs(600);
 pub struct LogStream {
     child: Child,
     pub rx: Receiver<String>,
+    /// A one-child kill-on-close job. Only the log stream belongs to it, so a
+    /// GUI exit can never take a container down with it.
+    #[cfg(windows)]
+    _job: Option<KillJob>,
 }
 
 impl LogStream {
@@ -47,107 +51,128 @@ impl Drop for LogStream {
     }
 }
 
-/// Put this process in a kill-on-close Job Object so every `wslc.exe` child it
-/// spawns dies with the GUI, including the `process::exit` fallback on Quit.
+/// A Job Object holding exactly one `wslc logs -f` child.
 ///
-/// Without this, a forced exit or crash leaves `wslc logs -f` behind; those
-/// orphans keep polling and show up as the GUI "still running" with CPU use.
+/// `KILL_ON_JOB_CLOSE` means the OS reaps the stream even when the GUI dies via
+/// `process::exit` or Task Manager. Deliberately **not** applied to the GUI
+/// process itself: `wslc run` (foreground) can own a container, and killing it
+/// on exit would stop containers the user wants to keep running.
 #[cfg(windows)]
-pub fn install_child_reaper() {
-    use std::ffi::c_void;
-    use std::sync::OnceLock;
+struct KillJob(isize);
 
-    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+#[cfg(windows)]
+impl KillJob {
+    const KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const EXTENDED_LIMIT_INFORMATION: i32 = 9;
 
-    #[repr(C)]
-    struct BasicLimit {
-        per_process_user_time: i64,
-        per_job_user_time: i64,
-        limit_flags: u32,
-        _pad1: u32,
-        minimum_working_set: usize,
-        maximum_working_set: usize,
-        active_process_limit: u32,
-        _pad2: u32,
-        affinity: usize,
-        priority_class: u32,
-        scheduling_class: u32,
-    }
+    fn new_for(child: &Child) -> Option<Self> {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
 
-    #[repr(C)]
-    #[derive(Default)]
-    struct IoCounters {
-        read_operations: u64,
-        write_operations: u64,
-        other_operations: u64,
-        read_bytes: u64,
-        write_bytes: u64,
-        other_bytes: u64,
-    }
-
-    #[repr(C)]
-    struct ExtendedLimit {
-        basic: BasicLimit,
-        io: IoCounters,
-        process_memory_limit: usize,
-        job_memory_limit: usize,
-        peak_process_memory: usize,
-        peak_job_memory: usize,
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> isize;
-        fn SetInformationJobObject(job: isize, class: i32, info: *const c_void, length: u32)
-            -> i32;
-        fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
-        fn GetCurrentProcess() -> isize;
-    }
-
-    static JOB: OnceLock<isize> = OnceLock::new();
-    // Keep the job handle open for the whole process lifetime. When the process
-    // dies the OS closes it, and `KILL_ON_JOB_CLOSE` tears down every child.
-    let _ = JOB.get_or_init(|| unsafe {
-        let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
-        if job == 0 {
-            return 0;
+        #[repr(C)]
+        struct BasicLimit {
+            per_process_user_time: i64,
+            per_job_user_time: i64,
+            limit_flags: u32,
+            _pad1: u32,
+            minimum_working_set: usize,
+            maximum_working_set: usize,
+            active_process_limit: u32,
+            _pad2: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
         }
-        let info = ExtendedLimit {
-            basic: BasicLimit {
-                per_process_user_time: 0,
-                per_job_user_time: 0,
-                limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                _pad1: 0,
-                minimum_working_set: 0,
-                maximum_working_set: 0,
-                active_process_limit: 0,
-                _pad2: 0,
-                affinity: 0,
-                priority_class: 0,
-                scheduling_class: 0,
-            },
-            io: IoCounters::default(),
-            process_memory_limit: 0,
-            job_memory_limit: 0,
-            peak_process_memory: 0,
-            peak_job_memory: 0,
-        };
-        let ok = SetInformationJobObject(
-            job,
-            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-            &info as *const _ as *const c_void,
-            std::mem::size_of::<ExtendedLimit>() as u32,
-        );
-        if ok == 0 || AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
-            return 0;
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct IoCounters {
+            read_operations: u64,
+            write_operations: u64,
+            other_operations: u64,
+            read_bytes: u64,
+            write_bytes: u64,
+            other_bytes: u64,
         }
-        job
-    });
+
+        #[repr(C)]
+        struct ExtendedLimit {
+            basic: BasicLimit,
+            io: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory: usize,
+            peak_job_memory: usize,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> isize;
+            fn SetInformationJobObject(
+                job: isize,
+                class: i32,
+                info: *const c_void,
+                length: u32,
+            ) -> i32;
+            fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+        }
+
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job == 0 {
+                return None;
+            }
+            let info = ExtendedLimit {
+                basic: BasicLimit {
+                    per_process_user_time: 0,
+                    per_job_user_time: 0,
+                    limit_flags: Self::KILL_ON_JOB_CLOSE,
+                    _pad1: 0,
+                    minimum_working_set: 0,
+                    maximum_working_set: 0,
+                    active_process_limit: 0,
+                    _pad2: 0,
+                    affinity: 0,
+                    priority_class: 0,
+                    scheduling_class: 0,
+                },
+                io: IoCounters::default(),
+                process_memory_limit: 0,
+                job_memory_limit: 0,
+                peak_process_memory: 0,
+                peak_job_memory: 0,
+            };
+            let ok = SetInformationJobObject(
+                job,
+                Self::EXTENDED_LIMIT_INFORMATION,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<ExtendedLimit>() as u32,
+            );
+            if ok == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as isize) == 0 {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
 }
 
-#[cfg(not(windows))]
-pub fn install_child_reaper() {}
+#[cfg(windows)]
+impl Drop for KillJob {
+    fn drop(&mut self) {
+        // KILL_ON_JOB_CLOSE fires here; the child is also killed explicitly by
+        // `LogStream::drop` before this handle is released.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn CloseHandle(handle: isize) -> i32;
+}
 
 /// Windows process creation flag: do not allocate a console window.
 #[cfg(windows)]
@@ -264,7 +289,15 @@ impl WslcClient {
             });
         }
 
-        Ok(LogStream { child, rx })
+        #[cfg(windows)]
+        let job = KillJob::new_for(&child);
+
+        Ok(LogStream {
+            child,
+            rx,
+            #[cfg(windows)]
+            _job: job,
+        })
     }
 
     /// Spawn wslc, capture stdout/stderr, and enforce the timeout by killing the
@@ -394,7 +427,39 @@ fn parse_resource_list<T: serde::de::DeserializeOwned>(raw: &str, command: &str)
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    use super::KillJob;
     use super::{parse_resource_list, strip_copyright_header};
+
+    /// 只包日志流的 Job 必须真的能杀掉自己的子进程；测试进程本身不在
+    /// Job 里，所以测试能继续跑完就是「不会连带杀 GUI/容器」的旁证。
+    #[cfg(windows)]
+    #[test]
+    fn kill_job_reaps_only_its_child() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        let job = KillJob::new_for(&child).expect("create job");
+        drop(job);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if child.try_wait().expect("try_wait").is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("kill-on-close job did not reap its child");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
 
     /// ≥3.x 的 NDJSON 多行对象（含对象间空行、CRLF 行尾）逐行解析。
     #[test]
