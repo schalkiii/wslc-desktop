@@ -18,6 +18,12 @@ use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+/// Graceful-quit window before the native fallback terminates the process.
+///
+/// The UI normally handles `WM_CLOSE` well before this; 750 ms keeps the
+/// "Quit" action visibly immediate while still allowing eframe to save state.
+const QUIT_FALLBACK: Duration = Duration::from_millis(750);
+
 /// Menu item ids (kept stable — they are what `MenuEvent` reports back).
 const MENU_SHOW: &str = "wslc-show";
 const MENU_HIDE: &str = "wslc-hide";
@@ -98,10 +104,11 @@ impl Tray {
                     menu_quit.store(true, Ordering::SeqCst);
                     close_window_native(&menu_hwnd);
                     // Last-resort exit if the UI loop never wakes or never
-                    // processes Close. Two seconds is enough for a graceful
-                    // save when the loop is alive.
+                    // processes Close. Keep this short: a hidden window may
+                    // never run another frame, and a multi-second delay looks
+                    // like a stuck process in Task Manager.
                     std::thread::spawn(|| {
-                        std::thread::sleep(Duration::from_secs(2));
+                        std::thread::sleep(QUIT_FALLBACK);
                         std::process::exit(0);
                     });
                 }
@@ -169,21 +176,69 @@ impl Tray {
 mod native {
     use std::sync::atomic::{AtomicIsize, Ordering};
 
-    const SW_HIDE: i32 = 0;
+    const SW_MINIMIZE: i32 = 6;
     const SW_RESTORE: i32 = 9;
     const WM_CLOSE: u32 = 0x0010;
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+    const WS_EX_APPWINDOW: isize = 0x0004_0000;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
 
     #[link(name = "user32")]
     extern "system" {
         fn ShowWindow(hwnd: isize, command: i32) -> i32;
         fn SetForegroundWindow(hwnd: isize) -> i32;
         fn PostMessageW(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> i32;
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+        fn SetWindowPos(
+            hwnd: isize,
+            insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+    }
+
+    /// Switch the native window between taskbar app and tray-only tool window.
+    ///
+    /// eframe's glow backend busy-loops at ~100% of one core when the window is
+    /// hidden with `ShowWindow(SW_HIDE)` / `ViewportCommand::Visible(false)`.
+    /// Minimizing keeps the event loop reactive at well under 1%, and
+    /// `WS_EX_TOOLWINDOW` removes the taskbar entry so the user only sees the
+    /// tray icon. `SWP_FRAMECHANGED` makes Windows apply the style immediately.
+    fn set_tool_window(hwnd: isize, tool: bool) {
+        let mut ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        ex = if tool {
+            (ex | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW
+        } else {
+            (ex & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+        };
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+            SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
     }
 
     pub fn show_window(hwnd: &AtomicIsize) {
         let hwnd = hwnd.load(Ordering::SeqCst);
         if hwnd != 0 {
             unsafe {
+                set_tool_window(hwnd, false);
                 // SW_RESTORE both shows a hidden window and un-minimizes it.
                 ShowWindow(hwnd, SW_RESTORE);
                 SetForegroundWindow(hwnd);
@@ -195,7 +250,8 @@ mod native {
         let hwnd = hwnd.load(Ordering::SeqCst);
         if hwnd != 0 {
             unsafe {
-                ShowWindow(hwnd, SW_HIDE);
+                set_tool_window(hwnd, true);
+                ShowWindow(hwnd, SW_MINIMIZE);
             }
         }
     }
@@ -268,7 +324,8 @@ fn tray_icon_data() -> Option<Icon> {
 
 #[cfg(test)]
 mod tests {
-    use super::{command_for_menu_id, TrayCommand};
+    use super::{command_for_menu_id, TrayCommand, QUIT_FALLBACK};
+    use std::time::Duration;
 
     /// 托盘菜单 id 必须稳定映射到命令；未知 id 直接忽略。
     #[test]
@@ -293,5 +350,13 @@ mod tests {
         const RGBA: &[u8] = include_bytes!("../assets/icon_rgba.bin");
         assert_eq!(RGBA.len(), 256 * 256 * 4);
         assert!(super::tray_icon_data().is_some(), "tray icon build failed");
+    }
+
+    /// Quit must not leave a multi-second ghost process when the hidden window
+    /// never processes `WM_CLOSE`; keep the native fallback under one second.
+    #[test]
+    fn quit_fallback_stays_short() {
+        assert!(QUIT_FALLBACK <= Duration::from_secs(1));
+        assert!(QUIT_FALLBACK >= Duration::from_millis(250));
     }
 }

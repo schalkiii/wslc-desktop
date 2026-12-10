@@ -139,7 +139,7 @@ impl WslcDesktopApp {
                     // Auto-refresh toggle.
                     if ui
                         .selectable_label(self.settings.auto_refresh, "⟲ Auto")
-                        .on_hover_text("Auto-refresh every 2s")
+                        .on_hover_text("Auto-refresh every 5s")
                         .clicked()
                     {
                         self.settings.auto_refresh = !self.settings.auto_refresh;

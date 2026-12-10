@@ -3,6 +3,39 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.3] - 2026-12-10
+
+### Fixed
+
+- **Tray hide no longer burns a CPU core.** On Windows, hiding the eframe
+  window with `SW_HIDE` / `ViewportCommand::Visible(false)` makes the glow
+  backend repaint continuously: a silent instance burned 18.45 s of CPU in
+  20 s (92% of one core). Hiding now switches the window to
+  `WS_EX_TOOLWINDOW` and minimizes it; the same silent instance measures
+  **0.000%** over a 20 s sample, and no taskbar entry is left behind. Showing
+  it restores the taskbar style and un-minimizes.
+- **Tray Quit exits immediately.** The native fallback is now 750 ms instead
+  of 2 s; a real menu click ends the process in ~0.4 s.
+- **Quit no longer leaves `wslc logs -f` orphans.** A kill-on-close Job Object
+  now owns every child, and `LogStream` kills its child on drop. Fifteen
+  orphaned `wslc.exe logs -f` processes from earlier forced exits were found
+  and reaped; a forced kill of the GUI now leaves zero.
+- **Polling no longer starves itself.** `wslc stats` takes ~2 s of wall time
+  but was called on every 2 s snapshot. Snapshots now run every 5 s and stats
+  every 10 s on independent deadlines; actions still refresh both immediately.
+  On a 7-container host the four list calls cost ~0.45 s of CPU per round, so
+  the old cadence kept a core busy almost continuously.
+
+### Changed
+
+- Local builds use `CARGO_TARGET_DIR=Z:\rust_target`; the project
+  `.cargo/config.toml` intentionally does not hard-code this path, so GitHub
+  Actions (no Z: drive) still builds normally.
+
+### Tests
+
+- 77 unit tests, including the new stats-vs-snapshot cadence guard.
+
 ## [0.4.2] - 2026-12-07
 
 ### Fixed

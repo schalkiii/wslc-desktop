@@ -812,8 +812,12 @@ impl WslcDesktopApp {
                     });
             });
 
-        // Keep repainting so the toast expires on time.
-        ctx.request_repaint_after(Duration::from_millis(200));
+        // Keep repainting so the toast expires on time, but never start a
+        // frame loop for a hidden window; it has no observer and this timer
+        // used to keep the event loop busy indefinitely.
+        if self.window_visible {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
     }
 }
 

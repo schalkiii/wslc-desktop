@@ -7,7 +7,7 @@
 //!
 //! Long-running requests (pulls, foreground runs, lifecycle actions, execs)
 //! go to a single serialized "slow lane" thread instead of the polling thread:
-//! a 600 s image pull must not freeze the 2 s snapshot refresh. Only one slow
+//! a 600 s image pull must not freeze the 5 s snapshot refresh. Only one slow
 //! request runs at a time, maintaining the previous action-ordering semantics.
 
 use std::collections::VecDeque;
@@ -22,7 +22,17 @@ use crate::wslc::{
 };
 
 /// Snapshot poll cadence (containers + images + volumes + networks + stats).
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
+///
+/// `wslc list`/`images`/`volume list`/`network list` cost roughly 0.5 s of CPU
+/// per round on a 7-container host. Polling them every 2 s kept one core busy
+/// almost continuously for no visible benefit; 5 s still feels live because
+/// actions trigger an immediate refresh.
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// `wslc stats` takes ~2 s of wall time and ~50 ms of CPU. It is deliberately
+/// slower than the list poll: CPU/MEM columns do not need 2 s freshness, and a
+/// 10 s cadence keeps the table readable while cutting subprocess churn.
+const STATS_INTERVAL: Duration = Duration::from_secs(10);
 
 /// How long a login launch waits for the WSL VM / `wslc` to become usable.
 const AUTOSTART_WAIT: Duration = Duration::from_secs(180);
@@ -763,8 +773,10 @@ struct Worker {
     auto_refresh: bool,
     /// Whether the window is currently visible to the user.
     window_visible: bool,
-    /// Timestamp of the last periodic poll.
+    /// Timestamp of the last periodic snapshot poll.
     last_poll: Instant,
+    /// Timestamp of the last periodic stats poll.
+    last_stats: Instant,
     /// Active log-follow stream and the target it belongs to.
     log_stream: Option<(String, LogStream)>,
     /// Long-running requests run off-thread so periodic polls keep flowing.
@@ -784,6 +796,7 @@ pub fn spawn(ctx: egui::Context) -> WorkerHandle {
             auto_refresh: true,
             window_visible: true,
             last_poll: Instant::now(),
+            last_stats: Instant::now(),
             log_stream: None,
             slow: SlowLane::new(client, worker_tx, ctx.clone()),
         };
@@ -793,6 +806,8 @@ pub fn spawn(ctx: egui::Context) -> WorkerHandle {
         let _ = worker.tx.send(WorkerEvent::Version(version));
         worker.poll_snapshot();
         worker.poll_stats();
+        worker.last_poll = Instant::now();
+        worker.last_stats = worker.last_poll;
         ctx.request_repaint();
 
         loop {
@@ -821,6 +836,7 @@ pub fn spawn(ctx: egui::Context) -> WorkerHandle {
                 worker.poll_snapshot();
                 worker.poll_stats();
                 worker.last_poll = Instant::now();
+                worker.last_stats = worker.last_poll;
                 ctx.request_repaint();
             }
 
@@ -833,14 +849,23 @@ pub fn spawn(ctx: egui::Context) -> WorkerHandle {
             // entirely: there is no observer, and login autostart runs as a
             // slow-lane request that does not depend on this poll. Tray
             // commands are handled natively, so no repaint is required.
-            if worker.auto_refresh
-                && should_poll(worker.window_visible)
-                && worker.last_poll.elapsed() >= POLL_INTERVAL
-            {
-                worker.poll_snapshot();
-                worker.poll_stats();
-                worker.last_poll = Instant::now();
-                ctx.request_repaint();
+            // Stats run on their own slower cadence because `wslc stats` takes
+            // ~2 s of wall time and would otherwise starve the list poll.
+            if worker.auto_refresh && should_poll(worker.window_visible) {
+                let mut refreshed = false;
+                if worker.last_poll.elapsed() >= POLL_INTERVAL {
+                    worker.poll_snapshot();
+                    worker.last_poll = Instant::now();
+                    refreshed = true;
+                }
+                if worker.last_stats.elapsed() >= STATS_INTERVAL {
+                    worker.poll_stats();
+                    worker.last_stats = Instant::now();
+                    refreshed = true;
+                }
+                if refreshed {
+                    ctx.request_repaint();
+                }
             }
 
             std::thread::sleep(Duration::from_millis(80));
@@ -919,6 +944,8 @@ impl Worker {
             UiRequest::RefreshNow => {
                 self.poll_snapshot();
                 self.poll_stats();
+                self.last_poll = Instant::now();
+                self.last_stats = self.last_poll;
             }
             UiRequest::SetAutoRefresh(on) => self.auto_refresh = on,
             UiRequest::SetPollingContext { window_visible } => {
@@ -929,6 +956,7 @@ impl Worker {
                     self.poll_snapshot();
                     self.poll_stats();
                     self.last_poll = Instant::now();
+                    self.last_stats = self.last_poll;
                 }
             }
             UiRequest::StartLogFollow { target, timestamps } => {
@@ -1169,5 +1197,14 @@ mod tests {
     fn polling_is_paused_while_hidden() {
         assert!(should_poll(true));
         assert!(!should_poll(false));
+    }
+
+    /// `wslc stats` costs ~2 s of wall time, so it must not run on every list
+    /// poll. Keep the slower cadence and a bounded upper limit for freshness.
+    #[test]
+    fn stats_poll_is_slower_than_snapshot() {
+        assert!(STATS_INTERVAL > POLL_INTERVAL);
+        assert!(POLL_INTERVAL <= Duration::from_secs(10));
+        assert!(STATS_INTERVAL <= Duration::from_secs(30));
     }
 }

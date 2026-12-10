@@ -31,6 +31,11 @@ const SETTINGS_KEY: &str = "wslc_desktop_settings";
 /// eframe storage key for the saved-commands library.
 const SAVED_COMMANDS_KEY: &str = "wslc_saved_commands";
 
+// The worker owns the only recurring clock: every snapshot poll ends with a
+// `Context::request_repaint()`, so the UI is already event-driven. Scheduling a
+// timer in `update()` on top of that added a permanent frame loop even when
+// nothing changed; on a hidden window it never stopped at all.
+
 /// Persisted user preferences.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Settings {
@@ -1123,7 +1128,7 @@ impl WslcDesktopApp {
     }
 
     /// Inspect every container once and cache rebuildable profiles. Runs on
-    /// the slow lane, so 27 containers do not freeze the 2 s snapshot.
+    /// the slow lane, so 27 containers do not freeze the 5 s snapshot.
     pub(crate) fn scan_profiles(&mut self) {
         if self.operation_running("scan updates") {
             return;
@@ -1239,7 +1244,6 @@ impl WslcDesktopApp {
                     if let Some(tray) = &self.tray {
                         tray.hide_window();
                     }
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                     self.window_visible = false;
                     self.sync_polling_context();
                 }
@@ -1293,7 +1297,6 @@ impl eframe::App for WslcDesktopApp {
                 if let Some(tray) = &self.tray {
                     tray.hide_window();
                 }
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.window_visible = false;
                 self.sync_polling_context();
             } else {
@@ -1314,7 +1317,9 @@ impl eframe::App for WslcDesktopApp {
             && self.tray.is_some()
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            if let Some(tray) = &self.tray {
+                tray.hide_window();
+            }
             self.window_visible = false;
             self.sync_polling_context();
             self.tray_hint_pending = true;
@@ -1352,8 +1357,8 @@ impl eframe::App for WslcDesktopApp {
         self.draw_command_dialog(ctx);
         self.draw_toast(ctx);
 
-        // Keep the UI live even without input so polling data flows in.
-        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        // No idle repaint here. The worker wakes this UI after each poll, each
+        // action, and each log chunk; a timer would only redraw unchanged data.
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

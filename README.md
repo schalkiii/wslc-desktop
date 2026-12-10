@@ -26,8 +26,8 @@
 | **Run wizard** | image / name / port mappings / env vars / volume mounts / network / workdir / user / hostname / memory / CPU count / entrypoint / command / **restart policy (no / always / unless-stopped / on-failure)** / detached / auto-remove / publish-all-ports; live `wslc run …` preview you can copy; **Save to Commands** checkbox also stores the command in the library (named after the container, same name overwrites) |
 | **Detail panel** | Logs (**streaming follow `-f`**, timestamps, reload, copy-all), raw `inspect` JSON, CPU% / memory chart for the selected container, Exec (running containers only) |
 | **Saved Commands** | Save & persist any `wslc run …` command line; one-click run / copy / edit (📝) / delete; **click-to-sort by Name / Description / Command**; seeds **27 homelab container presets** from `wslc-menu.ps1` on first launch; "Restore presets" tops up without overwriting your custom entries; **local preset override**: drop a `presets.local.json` (gitignored, never committed) next to the exe or in the working directory to override builtin presets by name — ideal for personal commands carrying real credentials |
-| **Live monitoring** | Background 2s `wslc stats` poll, scrolling samples for trend charts; container list shows CPU / Mem / Mem% / Net I/O / Block I/O / PIDs directly. **Polling pauses while the window is hidden** (no wslc subprocesses in the tray), resumes with an immediate refresh when shown |
-| **Non-blocking actions** | Long-running calls (`pull` / `run` / lifecycle actions / `logs` / `inspect` / `exec` / create) run in a **serialized slow lane** off the polling thread — a 600 s image pull no longer freezes the 2 s refresh, and actions keep their one-at-a-time ordering |
+| **Live monitoring** | Background 5s snapshot + 10s `wslc stats` poll, scrolling samples for trend charts; container list shows CPU / Mem / Mem% / Net I/O / Block I/O / PIDs directly. **Polling pauses while the window is hidden** (no wslc subprocesses in the tray), resumes with an immediate refresh when shown |
+| **Non-blocking actions** | Long-running calls (`pull` / `run` / lifecycle actions / `logs` / `inspect` / `exec` / create) run in a **serialized slow lane** off the polling thread — a 600 s image pull no longer freezes the 5 s refresh, and actions keep their one-at-a-time ordering |
 | **Experience** | Dark / light theme toggle (persisted), **global UI-scale slider** (top bar `× UI`, 80%–250% live, scales layout + fonts together, defaults to 110%), filter by name / image / driver, danger-action confirmation, result toasts, bottom status bar (counts + live/paused + "updated Ns ago"), state color coding, **bundled CJK font** (Noto Sans SC subset so Chinese command descriptions render instead of tofu boxes), **all icons / symbols bundled** (window icon + action buttons + sort arrows ship with the font, so nothing boxes on any host) |
 | **Autostart & tray** | **Start with Windows** via the per-user `HKCU\…\Run` key (no admin rights), **silent login start** (tray icon only, no window flash), notification-area icon (left-click shows the window; right-click menu: show / hide / quit — works while hidden), **close-to-tray** (the × button hides the window instead of quitting), **per-container autostart checkboxes** in the `Login` column (checking any container also enables Start with Windows; the login sequence runs on a background thread), and **quit-after-autostart** (exit once every autostart container is running; 180 s give-up timeout) |
 
@@ -47,7 +47,7 @@
         (mpsc channel, non-blocking)            │
 ┌───────────────┴───────────────▼──────────────┐
 │        polling worker thread (poller.rs)       │
-│  2s snapshot/stats poll (paused when hidden)  │
+│  5s snapshot + 10s stats (paused when hidden)  │
 │  + control requests + log-stream pump         │
 └───────────────────────┬──────────────────────┘
                         │ dispatches slow requests
@@ -68,8 +68,8 @@
 **Key design choices:**
 
 - **The UI never blocks**: every `wslc` subprocess call runs on a background thread and talks to the UI over `std::sync::mpsc`; no tokio.
-- **Two-lane scheduling**: the polling thread only does control work and the 2 s snapshot. Slow requests are queued in a single-flight lane, so a 600 s pull cannot stall the refresh, and actions stay strictly ordered.
-- **An idle tray is truly idle**: while the window is hidden, no wslc subprocess is spawned. Tray menu events are handled by native callbacks that restore/hide the window directly and request a repaint — they do not depend on the hidden window's `update()` loop. Showing the window refreshes immediately.
+- **Two-lane scheduling**: the polling thread only does control work and the 5 s snapshot. Slow requests are queued in a single-flight lane, so a 600 s pull cannot stall the refresh, and actions stay strictly ordered.
+- **An idle tray is truly idle**: while the window is hidden, no wslc subprocess is spawned. Tray menu events are handled by native callbacks that restore/hide the window directly and request a repaint — they do not depend on the hidden window's `update()` loop. Showing the window refreshes immediately. On Windows the hide path uses `WS_EX_TOOLWINDOW` + minimize, not `SW_HIDE`: eframe/glow busy-loops at ~one full core when a window is hidden, while minimized stays under 1%.
 - **Login autostart does not depend on UI frames**: `--autostart` starts checked containers on the background slow lane and waits up to 180 s for `wslc` to become ready, so a silent launch cannot hide the window before the sequence runs.
 - **No console flash**: each subprocess is spawned with `CREATE_NO_WINDOW` (`0x08000000`) on Windows.
 - **Bounded timeouts**: every command has a timeout (default 20s); on timeout it is killed and an error returned, so the UI can't hang.
@@ -188,7 +188,7 @@ See [`docs/竞品拆解与技术方案.md`](docs/竞品拆解与技术方案.md)
   - CRUD for containers / images / volumes / networks.
   - Lifecycle ops: start / stop / restart (emulated as stop+start) / kill / remove (forceable).
   - Run wizard: image / name / ports / env / volumes / network / workdir / user / hostname / memory / CPU / entrypoint / command, with a live `wslc run …` preview.
-  - Live stats charts: background 2s `wslc stats` poll, scrolling CPU / memory trend samples.
+  - Live stats charts: background 10s `wslc stats` poll, scrolling CPU / memory trend samples.
   - Streaming logs (follow `-f`, timestamps, copy-all) + raw `inspect` JSON.
   - Exec into running containers.
   - Dark theme (persisted).
@@ -209,7 +209,7 @@ See [`docs/竞品拆解与技术方案.md`](docs/竞品拆解与技术方案.md)
   - **Per-container autostart checkboxes** (`Login` column): checked containers are started when the app itself is auto-started at login; checking any container also enables Start with Windows.
   - **Quit-after-autostart** option: the app exits on its own once every autostart container is running (180 s give-up timeout).
 - **M4 (2026-11-16)**:
-  - **Two-lane worker**: long-running wslc calls moved to a serialized slow lane, so a 600 s `pull` no longer freezes the 2 s snapshot refresh.
+  - **Two-lane worker**: long-running wslc calls moved to a serialized slow lane, so a 600 s `pull` no longer freezes the 5 s snapshot refresh.
   - **Idle tray polling**: no wslc subprocesses while the window is hidden; immediate refresh when shown.
 - **M5 (2026-12-07)**:
   - **Container update center**: batch `wslc inspect` captures real image ids, compares them with local tags; Pull-to-check, per-container rebuild, automatic pre-update backup, rollback on failure.
@@ -219,10 +219,16 @@ See [`docs/竞品拆解与技术方案.md`](docs/竞品拆解与技术方案.md)
 - **M5.2 (2026-12-07)**:
   - **Update all batch rebuild**: rebuilds every `update available` container one at a time, with an auto backup before each, stopping at the first failure; Operations shows `done/total + current container`.
 - **M5.3 (2026-12-07)**:
-  - **Tray menu fixed**: show / hide / quit now run from native menu callbacks and work while the window is hidden; quit has a 2 s fallback exit.
+  - **Tray menu fixed**: show / hide / quit now run from native menu callbacks and work while the window is hidden; quit has a 750 ms fallback exit.
   - **Silent startup fixed**: `--silent` hides after the first painted frame, so eframe cannot leave a visible/minimized window behind.
   - **Login autostart fixed**: checked containers start on the background slow lane, waiting up to 180 s for wslc, independent of UI frames.
   - **Immediate autostart persistence**: login settings go to `%APPDATA%\wslc-desktop\autostart.json`; checking a container enables Start with Windows, and existing checked lists migrate automatically.
+- **M5.4 (2026-12-10)**:
+  - **Tray hide no longer burns a core**: `SW_HIDE` makes eframe/glow repaint continuously at ~92% of one core; hiding now uses `WS_EX_TOOLWINDOW` + minimize, dropping tray-idle CPU below 0.3% and removing the taskbar entry.
+  - **Faster tray quit**: fallback shortened from 2 s to 750 ms; measured menu quit exits in ~0.4 s.
+  - **No orphaned log streams**: a kill-on-close Job Object owns every `wslc.exe` child and `LogStream` kills on drop; forced GUI exit leaves zero `wslc logs -f` behind.
+  - **Polling cadence split**: snapshots 2 s → 5 s, `wslc stats` 2 s → 10 s. A single stats call takes ~2 s, so it used to starve the polling thread.
+  - **Build output moved off C:**: local `CARGO_TARGET_DIR=Z:\rust_target` (machine-local only; CI still builds normally).
 
 ---
 

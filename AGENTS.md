@@ -4,8 +4,8 @@ Windows 桌面 GUI（Rust + egui/eframe），管理 Microsoft WSL Containers（`
 
 ## 怎么跑
 
-- 开发：`cargo run`　·　Release：`cargo build --release` → `target/release/wslc-desktop.exe`
-- 门禁：`cargo test`（75 例）+ `cargo clippy --all-targets`（零警告）+ `cargo fmt --check`
+- 开发：`cargo run`　·　Release：`cargo build --release` → `target/release/wslc-desktop.exe`（本机 `CARGO_TARGET_DIR=Z:\rust_target`，实际输出在 `Z:\rust_target\release`）
+- 门禁：`cargo test`（77 例）+ `cargo clippy --all-targets`（零警告）+ `cargo fmt --check`
 - UI 改动必须看真实窗口验证；`--silent` 启动只驻留托盘（窗口隐藏）。
 - **不要**用 `exe --version` 查版本：程序没有 CLI 版本参数，会启动 GUI 阻塞命令行；用 `git describe --tags`。
 - 发布：推 `v*` 标签即触发 `.github/workflows/release.yml`（windows-latest）发布 exe 资产。
@@ -17,7 +17,8 @@ Rust 2021 · eframe/egui 0.29（glow + persistence）· egui_plot · serde/serde
 ## 目录与约定
 
 - `src/wslc/`：GUI 无关后端——`client.rs` 进程执行（超时 + `CREATE_NO_WINDOW`）、`commands.rs` 封装、`types.rs` serde 双 schema（wslc 2.x 数组 / 3.x NDJSON）。
-- `src/poller.rs`：**轮询线程**（2s 快照 + 控制请求 + 日志流）与**串行慢车道**（单飞 FIFO：pull / run / 动作 / logs / inspect / exec）分离；`SetPollingContext` 只携带窗口可见性，隐藏时暂停轮询。**UI 线程绝不阻塞**，一切 wslc 调用走后台线程。
+- `src/poller.rs`：**轮询线程**（5s 快照 + 10s stats + 控制请求 + 日志流）与**串行慢车道**（单飞 FIFO：pull / run / 动作 / logs / inspect / exec）分离；`SetPollingContext` 只携带窗口可见性，隐藏时暂停轮询。**UI 线程绝不阻塞**，一切 wslc 调用走后台线程。
+- `wslc stats` 单次约 2 秒（wall），不能跟 5 秒快照同频；`STATS_INTERVAL` 必须明显大于 `POLL_INTERVAL`，否则轮询线程会被 stats 占满。
 - `src/app.rs` / `src/ui/`：状态与渲染（`layout.rs` 表格、`detail.rs` 详情、`dialogs.rs` 弹窗）。
 - `src/autostart.rs`：HKCU Run 键 + `--autostart` / `--silent` 解析；`src/tray.rs`：托盘图标（256→32 盒式降采样）。
 - 字体/图标全内置（`assets/`）：中文走 Noto Sans SC 子集；新增 UI 符号前确认字形在子集里（有单测护栏）。
@@ -28,13 +29,15 @@ Rust 2021 · eframe/egui 0.29（glow + persistence）· egui_plot · serde/serde
 
 - wslc 的 `container/image/volume/network prune` **没有 `--force`**，传了报「无法识别当前命令的参数名称」。
 - UI 缩放必须在 `update()` 首帧应用 `set_pixels_per_point`；在 `new()` 里调用会与未知的原生缩放相乘（150% 屏启动放大到 2.25×）。
-- 隐藏窗口下 eframe 可能不再调用 `update()`；关闭拦截 = `close_requested()` + `CancelClose` + `Visible(false)`，真正退出前先置 `quitting` 标志（否则被「关闭到托盘」吞掉）。
-- eframe 0.29 glow 后端在首帧绘制后会强制 `set_visible(true)`，`with_visible(false)` 无效。`--silent` 必须在第 2 帧再隐藏（本实现 `silent_launch_pending` + `frames_seen >= 2`），否则窗口会露出来。
+- **Windows 上禁止用 `ShowWindow(SW_HIDE)` 或 `ViewportCommand::Visible(false)` 隐藏主窗口**：eframe 0.29 的 glow 后端在窗口隐藏后会以约 92% 单核持续重绘（实测 20 秒烧 18.4 秒 CPU）。隐藏 = `WS_EX_TOOLWINDOW` + `SW_MINIMIZE`（`src/tray.rs::set_tool_window`），显示 = 清掉 toolwindow + `SW_RESTORE`；托盘驻留实测 <0.3%。
+- 关闭拦截 = `close_requested()` + `CancelClose` + 原生最小化，真正退出前先置 `quitting` 标志（否则被「关闭到托盘」吞掉）。
+- eframe 0.29 glow 后端在首帧绘制后会强制 `set_visible(true)`，`with_visible(false)` 无效。`--silent` 必须在第 2 帧再执行原生隐藏（本实现 `silent_launch_pending` + `frames_seen >= 2`），否则窗口会露出来。
 - **窗口隐藏后不保证再收到 `update()`，`request_repaint()` 也不保证唤醒**：托盘菜单必须用原生回调直接恢复/隐藏/关闭窗口，退出留 `process::exit` 兜底；`update()` 里的命令队列只同步可见性和提示，不承担动作。
 - **登录自启不能依赖 UI 快照**：`--autostart` 的启动请求直接在慢车道执行，等 `wslc list` 成功最多 180 秒；否则静默窗口先隐藏，首帧快照永远到不了，容器不会启动。
 - 登录相关设置（开关、静默、勾选名单）必须立即写入 `%APPDATA%\wslc-desktop\autostart.json`；eframe 的 30 秒 autosave 不能作为重启前唯一持久化路径。勾选容器时要同时打开全局 Run 键。
 - 登录自启完全由慢车道请求推进，不得依赖 UI 快照或 `autostart_active` 轮询豁免；隐藏窗口一律停轮询，否则又会回到「静默启动把自启卡死」的老路。
 - 验证「隐藏时无 wslc 调用」要按 **PID 变化**统计：本机有常驻 `wslc.exe`（与 GUI 无关），按"进程是否存在"计数恒为真，会误判。
+- **退出必须连带清理 wslc 子进程**：`main` 启动时把自己放进 `KILL_ON_JOB_CLOSE` 的 Job Object，`LogStream` 还要实现 `Drop` kill + wait。否则 `process::exit` / 强杀会留下 `wslc logs -f` 孤儿，用户看到的就是「GUI 退了但还有进程 + 2% CPU」。实测曾残留 15 个。
 - 改窗口行为后可用无头方式验证：`taskkill.exe /PID <pid>`（不带 `/F`，即 WM_CLOSE）后进程仍存活 ⇒ 关闭到托盘生效。
 - Git Bash 调 `taskkill.exe`/`reg.exe` 必须加 `MSYS2_ARG_CONV_EXCL='*'`，否则 `/PID`、`/F` 会被转成路径。
 - `wslc inspect` 的空集合可能是 `null`（Mounts / Ports / Env / Cmd / HostConfig）；解析必须按「缺省」处理，不能直接反序列化成 `Vec`/`BTreeMap`。
@@ -48,4 +51,5 @@ Rust 2021 · eframe/egui 0.29（glow + persistence）· egui_plot · serde/serde
 - v0.4.0（2026-12-07）：M5 更新中心 / 备份恢复 / Operations。
 - v0.4.1（2026-12-07）：M5.2 Update all 批量重建。
 - v0.4.2（2026-12-07）：M5.3 修复托盘显示/隐藏/退出、静默启动、登录自启（慢车道）、自启设置立即落盘。
+- v0.4.3（2026-12-10）：M5.4 托盘隐藏改为 toolwindow + 最小化（隐藏 CPU 92% → <0.3%）、Quit 兜底 750ms、快照 5s / stats 10s、构建目录迁到 `Z:\rust_target`、Job Object 清理 `wslc logs -f` 子进程。
 - 下一步与路线图以 README「Roadmap」为准；不要在此文件维护第二份路线图。

@@ -38,6 +38,117 @@ impl LogStream {
     }
 }
 
+impl Drop for LogStream {
+    /// A stream dropped without an explicit [`stop`](Self::stop) (switching
+    /// containers, closing the detail panel) must not leak `wslc logs -f`.
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Put this process in a kill-on-close Job Object so every `wslc.exe` child it
+/// spawns dies with the GUI, including the `process::exit` fallback on Quit.
+///
+/// Without this, a forced exit or crash leaves `wslc logs -f` behind; those
+/// orphans keep polling and show up as the GUI "still running" with CPU use.
+#[cfg(windows)]
+pub fn install_child_reaper() {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+
+    #[repr(C)]
+    struct BasicLimit {
+        per_process_user_time: i64,
+        per_job_user_time: i64,
+        limit_flags: u32,
+        _pad1: u32,
+        minimum_working_set: usize,
+        maximum_working_set: usize,
+        active_process_limit: u32,
+        _pad2: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operations: u64,
+        write_operations: u64,
+        other_operations: u64,
+        read_bytes: u64,
+        write_bytes: u64,
+        other_bytes: u64,
+    }
+
+    #[repr(C)]
+    struct ExtendedLimit {
+        basic: BasicLimit,
+        io: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory: usize,
+        peak_job_memory: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> isize;
+        fn SetInformationJobObject(job: isize, class: i32, info: *const c_void, length: u32)
+            -> i32;
+        fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+        fn GetCurrentProcess() -> isize;
+    }
+
+    static JOB: OnceLock<isize> = OnceLock::new();
+    // Keep the job handle open for the whole process lifetime. When the process
+    // dies the OS closes it, and `KILL_ON_JOB_CLOSE` tears down every child.
+    let _ = JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+        if job == 0 {
+            return 0;
+        }
+        let info = ExtendedLimit {
+            basic: BasicLimit {
+                per_process_user_time: 0,
+                per_job_user_time: 0,
+                limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                _pad1: 0,
+                minimum_working_set: 0,
+                maximum_working_set: 0,
+                active_process_limit: 0,
+                _pad2: 0,
+                affinity: 0,
+                priority_class: 0,
+                scheduling_class: 0,
+            },
+            io: IoCounters::default(),
+            process_memory_limit: 0,
+            job_memory_limit: 0,
+            peak_process_memory: 0,
+            peak_job_memory: 0,
+        };
+        let ok = SetInformationJobObject(
+            job,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            &info as *const _ as *const c_void,
+            std::mem::size_of::<ExtendedLimit>() as u32,
+        );
+        if ok == 0 || AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
+            return 0;
+        }
+        job
+    });
+}
+
+#[cfg(not(windows))]
+pub fn install_child_reaper() {}
+
 /// Windows process creation flag: do not allocate a console window.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
