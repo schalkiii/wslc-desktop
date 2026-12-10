@@ -144,7 +144,8 @@ wslc-desktop/
 │   └── make_font.py            #   font subsetting script (fontTools)
 ├── docs/
 │   ├── 竞品拆解与技术方案.md      # competitor teardown + architecture/tech-choice design doc (zh)
-│   └── 功能规划-容器更新与备份.md  # M5: update center / backup-restore / operations plan (zh)
+│   ├── 功能规划-容器更新与备份.md  # M5: update center / backup-restore / operations plan (zh)
+│   └── 性能基线.md               # v0.4.4 measured CPU / startup / memory / cleanup baseline (zh)
 ├── src/
 │   ├── main.rs                 # eframe entry point + launch-flag parsing
 │   ├── app.rs                  # app state, event loop, top-level layout

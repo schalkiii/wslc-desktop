@@ -23,7 +23,7 @@ Rust 2021 · eframe/egui 0.29（glow + persistence）· egui_plot · serde/serde
 - `src/autostart.rs`：HKCU Run 键 + `--autostart` / `--silent` 解析；`src/tray.rs`：托盘图标（256→32 盒式降采样）。
 - 字体/图标全内置（`assets/`）：中文走 Noto Sans SC 子集；新增 UI 符号前确认字形在子集里（有单测护栏）。
 - 预设命令一律占位化入库；真实凭据只进 gitignored `presets.local.json`。
-- 文档同步：功能变更同 commit 更新 README（中英）、`CHANGELOG.md`、`docs/测试计划.md`。
+- 文档同步：功能变更同 commit 更新 README（中英）、`CHANGELOG.md`、`docs/测试计划.md`；性能相关改动同时更新 `docs/性能基线.md`。
 
 ## 关键不变量（都是踩过的坑）
 
